@@ -175,7 +175,7 @@ fn handle_input_system(
             forward = left_stick_y;
         }
         if let Some(left_stick_x) = gamepad.get(GamepadAxis::LeftStickX) {
-            strafe = left_stick_x;
+            strafe = -left_stick_x;
         }
         
         // Right stick X for turning
