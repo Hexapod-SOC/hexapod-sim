@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["hexmath"]
+
+
+[package]
+name = "hexapod_sim"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hexmath = { path = "./hexmath" }
+bevy = { version = "0.18.0", features = ["free_camera"] }
+glam = "0.31.0"
+
+[workspace.dependencies]
