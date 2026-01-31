@@ -1,213 +1,138 @@
+//! Hexapod Simulation with Bevy
+//!
+//! A 3D visualization and simulation of a hexapod robot using the hexmath library.
+
 mod camera;
 
 use bevy::prelude::*;
-use bevy::input::gamepad::{GamepadConnection, GamepadEvent};
 use bevy_asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use camera::{CameraPlugin, CameraSettingsPlugin, ScenePlugin};
 use bevy_rapier3d::prelude::*;
-use hexmath::hexapod::{Hexapod, Leg, LegId};
-use hexmath::ik::{ik_solve_leg, Geometry};
-use glam::Vec3 as GlamVec3;
 
-const SCALE: f32 = 1.0 / 100.0; // scale from mm to bevy units (meters)
+// Import hexmath types with explicit names to avoid conflicts with Bevy
+use hexmath::{Hexapod, HexapodBuilder};
+use hexmath::gait::GaitType;
 
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// Scale factor: mm to Bevy units (meters)
+const SCALE: f32 = 1.0 / 100.0;
+
+// =============================================================================
+// Components & Resources
+// =============================================================================
+
+/// Main hexapod robot resource
 #[derive(Resource)]
-struct BodyEntity(Entity);
-
-#[derive(Resource)]
-struct WalkState {
-    time: f32,
-    speed: f32,
-    step_length: f32,
-    step_height: f32,
-    base_height: f32,
-    body_pos: Vec3,
-    body_velocity: Vec3,
+struct HexapodResource {
+    hexapod: Hexapod,
+    body_entity: Entity,
+    body_yaw: f32,
+    world_position: Vec3,
 }
 
 /// Input state from controller or keyboard
 #[derive(Resource, Default)]
 struct InputState {
-    /// Forward/backward movement (-1 to 1)
-    move_forward: f32,
-    /// Left/right strafe (-1 to 1)
-    move_strafe: f32,
-    /// Turn left/right (-1 to 1)
+    forward: f32,
+    strafe: f32,
     turn: f32,
-    /// Current body rotation (yaw) in radians
-    body_yaw: f32,
 }
 
-#[derive(Resource)]
-struct HexapodState(Hexapod);
-
-/// Marker component for the camera that follows the hexapod
+/// Camera that follows the hexapod
 #[derive(Component)]
 struct FollowCamera {
-    offset: Vec3,  // Offset from target (x, y, z) where y is height
+    offset: Vec3,
 }
 
+// =============================================================================
+// Plugin
+// =============================================================================
 
+/// Main hexapod simulation plugin
+pub struct HexapodPlugin;
 
-
-fn main() {
-    App::new()
-        .add_plugins(DefaultPlugins)
-        .add_plugins(RapierPhysicsPlugin::<NoUserData>::default())
-        .add_plugins(RapierDebugRenderPlugin::default())
-        // Example code plugins
-        .add_plugins((CameraPlugin, CameraSettingsPlugin, ScenePlugin))
-        .init_resource::<InputState>()
-        .add_systems(Startup, setup)
-        .add_systems(PostStartup, setup_follow_camera)
-        .add_systems(Update, (
-            handle_input_system,
-            walk_and_render_system,
-            camera_follow_system,
-        ).chain())
-        .run();
-}
-
-/// Setup the camera to follow the hexapod
-fn setup_follow_camera(
-    mut commands: Commands,
-    camera_query: Query<Entity, With<Camera3d>>,
-) {
-    if let Ok(camera_entity) = camera_query.single() {
-        commands.entity(camera_entity).insert(FollowCamera {
-            offset: Vec3::new(-2.5, 4.5, 9.0), // Camera offset from hexapod
-        });
+impl Plugin for HexapodPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<InputState>()
+            .add_systems(Startup, setup_hexapod)
+            .add_systems(PostStartup, setup_follow_camera)
+            .add_systems(Update, (
+                handle_input,
+                update_hexapod,
+                render_hexapod,
+                camera_follow,
+            ).chain());
     }
 }
 
-/// System to make camera follow the hexapod
-fn camera_follow_system(
-    walk: Res<WalkState>,
-    mut camera_query: Query<(&mut Transform, &FollowCamera), With<Camera3d>>,
-) {
-    if let Ok((mut camera_transform, follow)) = camera_query.single_mut() {
-        // Follow hexapod's X and Z position, keep camera's own height offset
-        let target_pos = Vec3::new(
-            walk.body_pos.x + follow.offset.x,
-            follow.offset.y,  // Keep fixed height
-            walk.body_pos.z + follow.offset.z,
-        );
-        
-        // Smoothly interpolate camera position
-        camera_transform.translation = camera_transform.translation.lerp(target_pos, 0.1);
-        
-        // Look at the hexapod
-        camera_transform.look_at(walk.body_pos, Vec3::Y);
-    }
-}
+// =============================================================================
+// Setup Systems
+// =============================================================================
 
-/// Handle gamepad and keyboard input for controlling the hexapod
-fn handle_input_system(
-    time: Res<Time>,
-    gamepads: Query<&Gamepad>,
-    keyboard: Res<ButtonInput<KeyCode>>,
-    mut input_state: ResMut<InputState>,
-) {
-    let dt = time.delta_secs();
-    
-    // Reset input
-    let mut forward = 0.0;
-    let mut strafe = 0.0;
-    let mut turn = 0.0;
-    
-    // Try to get gamepad input first
-    for gamepad in gamepads.iter() {
-        // Left stick for movement
-        if let Some(left_stick_y) = gamepad.get(GamepadAxis::LeftStickY) {
-            forward = left_stick_y;
-        }
-        if let Some(left_stick_x) = gamepad.get(GamepadAxis::LeftStickX) {
-            strafe = left_stick_x;
-        }
-        
-        // Right stick X for turning
-        if let Some(right_stick_x) = gamepad.get(GamepadAxis::RightStickX) {
-            turn = right_stick_x;
-        }
-        
-        // Triggers can also be used for turning
-        let left_trigger = gamepad.get(GamepadAxis::LeftZ).unwrap_or(0.0);
-        let right_trigger = gamepad.get(GamepadAxis::RightZ).unwrap_or(0.0);
-        if turn.abs() < 0.1 {
-            turn = right_trigger - left_trigger;
-        }
-    }
-    
-    // Keyboard fallback (WASD + QE for turning)
-    if forward.abs() < 0.1 && strafe.abs() < 0.1 && turn.abs() < 0.1 {
-        if keyboard.pressed(KeyCode::KeyW) {
-            forward = 1.0;
-        }
-        if keyboard.pressed(KeyCode::KeyS) {
-            forward = -1.0;
-        }
-        if keyboard.pressed(KeyCode::KeyA) {
-            strafe = -1.0;
-        }
-        if keyboard.pressed(KeyCode::KeyD) {
-            strafe = 1.0;
-        }
-        if keyboard.pressed(KeyCode::KeyQ) {
-            turn = -1.0;
-        }
-        if keyboard.pressed(KeyCode::KeyE) {
-            turn = 1.0;
-        }
-    }
-    
-    // Apply deadzone
-    if forward.abs() < 0.1 { forward = 0.0; }
-    if strafe.abs() < 0.1 { strafe = 0.0; }
-    if turn.abs() < 0.15 { turn = 0.0; }
-    
-    input_state.move_forward = forward;
-    input_state.move_strafe = strafe;
-    input_state.turn = turn;
-    
-    // Update body yaw based on turn input
-    let turn_speed = 1.5; // radians per second
-    input_state.body_yaw += turn * turn_speed * dt;
-}
-
-/// this component indicates what entities should rotate
-#[derive(Component)]
-struct Rotator;
-
-/// rotates the parent, which will result in the child also rotating
-fn rotator_system(time: Res<Time>, mut query: Query<&mut Transform, With<Rotator>>) {
-    for mut transform in &mut query {
-        transform.rotate_x(3.0 * time.delta_secs());
-    }
-}
-
-/// set up a simple scene with a "parent" cube and a "child" cube
-fn setup(
+fn setup_hexapod(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let cube_handle = meshes.add(Cuboid::new(2.0, 2.0, 2.0));
-    let cube_material_handle = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.8, 0.7, 0.6),
-        ..default()
+    // Create ground platform
+    spawn_ground(&mut commands, &mut meshes, &mut materials, &mut images);
+    
+    // Create hexapod
+    let hexapod = HexapodBuilder::new()
+        .standing_height(70.0)
+        .step_length(80.0)  // Step length in mm
+        .step_height(35.0)
+        .speed(1.5)
+        .gait_type(GaitType::Tripod)
+        .build();
+    
+    let body_height = hexapod.config.standing_height * SCALE;
+    
+    // Spawn body mesh
+    let body_entity = commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(
+            hexapod.config.body.width * SCALE,
+            hexapod.config.body.height * SCALE,
+            hexapod.config.body.length * SCALE,
+        ))),
+        MeshMaterial3d(materials.add(Color::srgb_u8(124, 144, 255))),
+        Transform::from_xyz(0.0, body_height, 0.0),
+        Name::new("HexapodBody"),
+    )).id();
+    
+    commands.insert_resource(HexapodResource {
+        hexapod,
+        body_entity,
+        body_yaw: 0.0,
+        world_position: bevy::prelude::Vec3::new(0.0, body_height, 0.0).into(),
     });
+}
 
-    // platform
+fn spawn_ground(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) {
     let platform_radius = 14.0;
     let platform_thickness = 0.1;
-    let checker = create_checkerboard(&mut images, 8, 8, 64, Color::srgb(0.9, 0.9, 0.9), Color::srgb(0.2, 0.2, 0.2));
+    
+    let checker = create_checkerboard(
+        images, 8, 8, 64,
+        Color::srgb(0.9, 0.9, 0.9),
+        Color::srgb(0.2, 0.2, 0.2),
+    );
+    
     let platform_material = materials.add(StandardMaterial {
         base_color_texture: Some(checker),
         perceptual_roughness: 0.9,
         ..default()
     });
+    
     commands.spawn((
         Mesh3d(meshes.add(Cuboid::new(
             platform_radius * 2.0,
@@ -220,41 +145,219 @@ fn setup(
         Collider::cuboid(platform_radius, platform_thickness * 0.5, platform_radius),
         Friction::coefficient(1.0),
         Restitution::coefficient(0.0),
+        Name::new("Ground"),
     ));
-
-
-
-    let hexapod = Hexapod::new();
-
-    let base_height = -70.0;
-    let body_height = (-base_height * SCALE).max(0.2);
-
-    let body = commands
-        .spawn((
-            Mesh3d(meshes.add(Cuboid::new(
-                hexapod.dimensions.body_width * SCALE,
-                hexapod.dimensions.body_height * SCALE,
-                hexapod.dimensions.body_length * SCALE,
-            ))),
-            MeshMaterial3d(materials.add(Color::srgb_u8(124, 144, 255))),
-            Transform::from_xyz(0.0, body_height, 0.0),
-        ))
-        .id();
-
-    render_legs(body, &hexapod, &mut commands, &mut meshes, &mut materials);
-
-    commands.insert_resource(BodyEntity(body));
-    commands.insert_resource(WalkState {
-        time: 0.0,
-        speed: 1.5,
-        step_length: 30.0,
-        step_height: 30.0,
-        base_height,
-        body_pos: Vec3::new(0.0, body_height, 0.0),
-        body_velocity: Vec3::ZERO,
-    });
-    commands.insert_resource(HexapodState(hexapod));
 }
+
+fn setup_follow_camera(
+    mut commands: Commands,
+    camera_query: Query<Entity, With<Camera3d>>,
+) {
+    if let Ok(camera_entity) = camera_query.single() {
+        commands.entity(camera_entity).insert(FollowCamera {
+            offset: bevy::prelude::Vec3::new(-2.5, 4.5, 9.0),
+        });
+    }
+}
+
+// =============================================================================
+// Update Systems
+// =============================================================================
+
+fn handle_input(
+    time: Res<Time>,
+    gamepads: Query<&Gamepad>,
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mut input: ResMut<InputState>,
+    mut hex_res: ResMut<HexapodResource>,
+) {
+    let dt = time.delta_secs();
+    
+    let mut forward = 0.0f32;
+    let mut strafe = 0.0f32;
+    let mut turn = 0.0f32;
+    
+    // Gamepad input
+    for gamepad in gamepads.iter() {
+        if let Some(y) = gamepad.get(GamepadAxis::LeftStickY) {
+            forward = y;
+        }
+        if let Some(x) = gamepad.get(GamepadAxis::LeftStickX) {
+            strafe = x;
+        }
+        if let Some(rx) = gamepad.get(GamepadAxis::RightStickX) {
+            turn = rx;
+        }
+        
+        // Triggers for turning
+        let lt = gamepad.get(GamepadAxis::LeftZ).unwrap_or(0.0);
+        let rt = gamepad.get(GamepadAxis::RightZ).unwrap_or(0.0);
+        if turn.abs() < 0.1 {
+            turn = rt - lt;
+        }
+    }
+    
+    // Keyboard fallback
+    if forward.abs() < 0.1 && strafe.abs() < 0.1 && turn.abs() < 0.1 {
+        if keyboard.pressed(KeyCode::KeyW) { forward = 1.0; }
+        if keyboard.pressed(KeyCode::KeyS) { forward = -1.0; }
+        if keyboard.pressed(KeyCode::KeyA) { strafe = -1.0; }
+        if keyboard.pressed(KeyCode::KeyD) { strafe = 1.0; }
+        if keyboard.pressed(KeyCode::KeyQ) { turn = -1.0; }
+        if keyboard.pressed(KeyCode::KeyE) { turn = 1.0; }
+    }
+    
+    // Deadzone
+    if forward.abs() < 0.1 { forward = 0.0; }
+    if strafe.abs() < 0.1 { strafe = 0.0; }
+    if turn.abs() < 0.15 { turn = 0.0; }
+    
+    input.forward = forward;
+    input.strafe = strafe;
+    input.turn = turn;
+    
+    // Update body yaw (negative for correct rotation direction)
+    let turn_speed = 1.5;
+    hex_res.body_yaw -= turn * turn_speed * dt;
+}
+
+fn update_hexapod(
+    time: Res<Time>,
+    input: Res<InputState>,
+    mut hex_res: ResMut<HexapodResource>,
+    mut body_query: Query<&mut Transform>,
+) {
+    let dt = time.delta_secs();
+    
+    // Base body movement speed at full input (in meters per second)
+    let base_speed_m = 0.5;
+    // Convert to mm/s for hexmath
+    let base_speed_mm = base_speed_m * 1000.0;
+    
+    // Tell hexapod the BASE speed (not scaled by input - gait handles that internally)
+    hex_res.hexapod.gait.set_body_speed(base_speed_mm);
+    
+    // Set movement from input (normalized -1 to 1)
+    hex_res.hexapod.set_velocity(input.forward, input.strafe);
+    hex_res.hexapod.set_turn(input.turn);
+    
+    // Update hexapod state
+    hex_res.hexapod.update(dt);
+    
+    // Calculate body movement from stance legs
+    let is_moving = input.forward.abs() > 0.01 || input.strafe.abs() > 0.01 || input.turn.abs() > 0.01;
+    
+    if is_moving {
+        // Movement direction in world frame (Bevy uses Y-up, Z is forward)
+        let yaw = hex_res.body_yaw;
+        let world_forward = Vec3::new(yaw.sin(), 0.0, yaw.cos());
+        let world_right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+        
+        // Body speed: base_speed * input direction (input is -1 to 1)
+        let movement = world_forward * input.forward * base_speed_m * dt
+                     + world_right * input.strafe * base_speed_m * dt;
+        
+        hex_res.world_position.x += movement.x;
+        hex_res.world_position.z += movement.z;
+    }
+    
+    // Update body height based on standing height
+    let body_height = hex_res.hexapod.config.standing_height * SCALE;
+    hex_res.world_position.y = body_height;
+    
+    // Update body transform
+    let body_entity = hex_res.body_entity;
+    let world_pos = hex_res.world_position;
+    let body_yaw = hex_res.body_yaw;
+    
+    if let Ok(mut transform) = body_query.get_mut(body_entity) {
+        transform.translation = world_pos;
+        transform.rotation = Quat::from_rotation_y(body_yaw);
+    }
+}
+
+fn render_hexapod(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    hex_res: Res<HexapodResource>,
+    children_query: Query<&Children>,
+) {
+    // Clear existing leg meshes
+    if let Ok(children) = children_query.get(hex_res.body_entity) {
+        for child in children.iter() {
+            commands.entity(child).despawn();
+        }
+    }
+    
+    // Render legs
+    let joint_radius = 0.05;
+    let capsule_radius = 0.035;
+    let joint_color = Color::srgb_u8(250, 230, 160);
+    let capsule_color = Color::srgb_u8(200, 200, 220);
+    
+    let joint_mesh = meshes.add(Sphere::new(joint_radius));
+    
+    commands.entity(hex_res.body_entity).with_children(|parent| {
+        for leg in hex_res.hexapod.legs_iter() {
+            // Get joint positions using FK
+            let joints = leg.get_joints_bevy(SCALE);
+            
+            // Spawn joint spheres
+            for joint_pos in &joints {
+                parent.spawn((
+                    Mesh3d(joint_mesh.clone()),
+                    MeshMaterial3d(materials.add(joint_color)),
+                    Transform::from_translation(*joint_pos),
+                ));
+            }
+            
+            // Spawn leg segments
+            let segments = [
+                (joints[0], joints[1]),
+                (joints[1], joints[2]),
+                (joints[2], joints[3]),
+            ];
+            
+            for (start, end) in segments {
+                let direction = end - start;
+                let length = direction.length();
+                if length <= f32::EPSILON {
+                    continue;
+                }
+                
+                let midpoint = start + direction * 0.5;
+                let rotation = Quat::from_rotation_arc(Vec3::Y, direction.normalize());
+                
+                parent.spawn((
+                    Mesh3d(meshes.add(Capsule3d::new(capsule_radius, length))),
+                    MeshMaterial3d(materials.add(capsule_color)),
+                    Transform::from_translation(midpoint).with_rotation(rotation),
+                ));
+            }
+        }
+    });
+}
+
+fn camera_follow(
+    hex_res: Res<HexapodResource>,
+    mut camera_query: Query<(&mut Transform, &FollowCamera), With<Camera3d>>,
+) {
+    if let Ok((mut camera_transform, follow)) = camera_query.single_mut() {
+        let target_pos = Vec3::new(
+            hex_res.world_position.x + follow.offset.x,
+            follow.offset.y,
+            hex_res.world_position.z + follow.offset.z,
+        );
+        
+        camera_transform.translation = camera_transform.translation.lerp(target_pos, 0.1);
+        camera_transform.look_at(hex_res.world_position, Vec3::Y);
+    }
+}
+
+// =============================================================================
+// Utility Functions
+// =============================================================================
 
 fn create_checkerboard(
     images: &mut Assets<Image>,
@@ -294,294 +397,20 @@ fn create_checkerboard(
     images.add(image)
 }
 
-fn walk_and_render_system(
-    time: Res<Time>,
-    input_state: Res<InputState>,
-    mut walk: ResMut<WalkState>,
-    mut hexapod: ResMut<HexapodState>,
-    body: Res<BodyEntity>,
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    children_query: Query<&Children>,
-    mut body_query: Query<&mut Transform>,
-) {
-    let dt = time.delta_secs();
-    
-    // Calculate movement magnitude from input
-    let move_magnitude = (input_state.move_forward.powi(2) + input_state.move_strafe.powi(2)).sqrt();
-    let is_moving = move_magnitude > 0.1 || input_state.turn.abs() > 0.1;
-    
-    // Only advance walk cycle if there's input
-    if is_moving {
-        walk.time += dt * walk.speed * move_magnitude.max(input_state.turn.abs());
-    }
+// =============================================================================
+// Main
+// =============================================================================
 
-    let tripod_a = [LegId::LeftFront, LegId::RightMiddle, LegId::LeftBack];
-    let tripod_b = [LegId::RightFront, LegId::LeftMiddle, LegId::RightBack];
-
-    // Ground level
-    let ground_level = 0.0;
-    let foot_radius = 0.03; // Small offset so feet don't clip into ground
-
-    // Track body movement from stance legs
-    let mut body_push = Vec3::ZERO;
-    let mut stance_count = 0;
-
-    // First pass: update leg IK targets
-    for (leg_id, phase_offset) in tripod_a
-        .into_iter()
-        .map(|id| (id, 0.0))
-        .chain(tripod_b.into_iter().map(|id| (id, std::f32::consts::PI)))
-    {
-        let phase = walk.time + phase_offset;
-        let swing = phase.sin().max(0.0); // 0 = stance, >0 = swing
-        
-        // Base stride from walk cycle
-        let stride_amount = phase.cos() * walk.step_length;
-        
-        // Calculate world-frame movement direction from input
-        // Forward is along body's facing direction, strafe is perpendicular
-        let move_dir_forward = input_state.move_forward;
-        let move_dir_strafe = input_state.move_strafe;
-        
-        // For turning, we add differential to left vs right legs
-        let is_left = matches!(leg_id, LegId::LeftFront | LegId::LeftMiddle | LegId::LeftBack);
-        let turn_differential = if is_left { -input_state.turn } else { input_state.turn };
-        
-        // Combine forward movement with turn differential
-        let effective_stride = stride_amount * (move_dir_forward + turn_differential * 0.5);
-        let strafe_stride = stride_amount * move_dir_strafe;
-        
-        // Left legs face opposite direction
-        let effective_stride = if is_left { -effective_stride } else { effective_stride };
-        let strafe_stride = if is_left { strafe_stride } else { -strafe_stride };
-
-        let leg = get_leg_mut(&mut hexapod.0, leg_id);
-        let reach = leg.femur_length * 0.6 + leg.tibia_length * 0.4;
-        
-        // Convert world-frame stride to leg-local frame
-        let mount_rad = leg.mount_angle.to_radians();
-        
-        // Combine forward stride and strafe into leg-local coordinates
-        // Forward stride affects Y, strafe affects how we rotate into local frame
-        let stride_local_x = effective_stride * mount_rad.sin() + strafe_stride * mount_rad.cos();
-        let stride_local_y = effective_stride * mount_rad.cos() - strafe_stride * mount_rad.sin();
-        
-        // Foot target in leg-local coordinates
-        let foot = GlamVec3::new(
-            leg.coxa_length + reach + stride_local_x,
-            stride_local_y,
-            walk.base_height + walk.step_height * swing,
-        );
-
-        let geom = Geometry {
-            coxa_len: leg.coxa_length,
-            femur_len: leg.femur_length,
-            tibia_len: leg.tibia_length,
-            coxa_attach_angle: 0.0,
-            femur_attach_angle: 0.0,
-            tibia_attach_angle: 0.0,
-        };
-
-        let angles = ik_solve_leg(geom, foot);
-        leg.set_target_angles(angles.coxa, angles.femur, angles.tibia);
-        
-        // If foot is in stance, calculate body push
-        if swing < 0.1 && is_moving {
-            let stride_velocity = -phase.sin() * walk.step_length * walk.speed;
-            
-            // Push in the direction we're trying to move
-            let push_forward = -stride_velocity * input_state.move_forward;
-            let push_strafe = stride_velocity * input_state.move_strafe;  // Positive for correct left/right
-            
-            body_push.z += push_forward * SCALE;
-            body_push.x += push_strafe * SCALE;
-            stance_count += 1;
-        }
-    }
-
-    // Second pass: find where stance feet end up, to determine body height
-    let mut stance_foot_heights: Vec<f32> = Vec::new();
-    
-    let all_legs = [
-        (&hexapod.0.legs.left_front, LegId::LeftFront),
-        (&hexapod.0.legs.left_middle, LegId::LeftMiddle),
-        (&hexapod.0.legs.left_back, LegId::LeftBack),
-        (&hexapod.0.legs.right_front, LegId::RightFront),
-        (&hexapod.0.legs.right_middle, LegId::RightMiddle),
-        (&hexapod.0.legs.right_back, LegId::RightBack),
-    ];
-    
-    for (leg, leg_id) in &all_legs {
-        let phase_offset = match leg_id {
-            LegId::LeftFront | LegId::RightMiddle | LegId::LeftBack => 0.0,
-            _ => std::f32::consts::PI,
-        };
-        let phase = walk.time + phase_offset;
-        let swing = phase.sin().max(0.0);
-        
-        // Only consider stance feet (swing < threshold)
-        if swing < 0.1 {
-            let joints = compute_leg_joints(leg);
-            // joints[3].y is the foot's vertical offset from body in Bevy coords
-            stance_foot_heights.push(joints[3].y);
-        }
-    }
-
-    // Calculate body height so lowest stance foot touches ground
-    let body_height = if !stance_foot_heights.is_empty() {
-        let lowest_foot_offset = stance_foot_heights.iter().cloned().fold(f32::INFINITY, f32::min);
-        // Body height = ground level - lowest foot offset + small gap
-        ground_level - lowest_foot_offset + foot_radius
-    } else {
-        walk.body_pos.y // Keep current height if no feet on ground
-    };
-
-    // Move body based on stance feet pushing (in world coordinates, rotated by body yaw)
-    if stance_count > 0 && is_moving {
-        let avg_push = body_push / stance_count as f32;
-        
-        // Rotate push by body yaw to get world movement
-        let yaw = input_state.body_yaw;
-        let world_push_x = avg_push.x * yaw.cos() - avg_push.z * yaw.sin();
-        let world_push_z = avg_push.x * yaw.sin() + avg_push.z * yaw.cos();
-        
-        walk.body_pos.x += world_push_x * dt;
-        walk.body_pos.z += world_push_z * dt;
-    }
-    walk.body_pos.y = body_height;
-
-    // Update body transform with position and rotation
-    if let Ok(mut transform) = body_query.get_mut(body.0) {
-        transform.translation = walk.body_pos;
-        transform.rotation = Quat::from_rotation_y(input_state.body_yaw);
-    }
-
-    clear_body_children(body.0, &mut commands, &children_query);
-    render_legs(body.0, &hexapod.0, &mut commands, &mut meshes, &mut materials);
-}
-
-fn render_legs(
-    body: Entity,
-    hexapod: &Hexapod,
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-) {
-    commands.entity(body).with_children(|parent| {
-        let joint_radius = 0.05;
-        let capsule_radius = 0.035;
-
-        let joint_color = Color::srgb_u8(250, 230, 160);
-        let capsule_color = Color::srgb_u8(200, 200, 220);
-        let joint_mesh_handle = meshes.add(Sphere::new(joint_radius));
-
-        let mut spawn_leg_from_angles = |leg: &Leg| {
-            let all_joints = compute_leg_joints(leg);
-            let anchor = all_joints[0];
-            let coxa_end = all_joints[1];
-            let femur_end = all_joints[2];
-            let tibia_end = all_joints[3];
-            for joint in all_joints.iter() {
-                parent.spawn((
-                    Mesh3d(joint_mesh_handle.clone()),
-                    MeshMaterial3d(materials.add(joint_color)),
-                    Transform::from_translation(*joint),
-                ));
-            }
-
-            let segments = [
-                (anchor, coxa_end),
-                (coxa_end, femur_end),
-                (femur_end, tibia_end),
-            ];
-
-            for (start, end) in segments {
-                let direction = end - start;
-                let length = direction.length();
-                if length <= f32::EPSILON {
-                    continue;
-                }
-
-                let midpoint = start + direction * 0.5;
-                let rotation = Quat::from_rotation_arc(Vec3::Y, direction.normalize());
-
-                parent.spawn((
-                    Mesh3d(meshes.add(Capsule3d::new(capsule_radius, length))),
-                    MeshMaterial3d(materials.add(capsule_color)),
-                    Transform::from_translation(midpoint).with_rotation(rotation),
-                ));
-            }
-        };
-
-        let legs = [
-            &hexapod.legs.left_front,
-            &hexapod.legs.left_middle,
-            &hexapod.legs.left_back,
-            &hexapod.legs.right_front,
-            &hexapod.legs.right_middle,
-            &hexapod.legs.right_back,
-        ];
-
-        for leg in legs {
-            spawn_leg_from_angles(leg);
-        }
-    });
-}
-
-
-
-fn compute_leg_joints(leg: &Leg) -> [Vec3; 4] {
-    let anchor = Vec3::new(
-        leg.location.x * SCALE,
-        leg.location.z * SCALE,
-        leg.location.y * SCALE,
-    );
-
-    let coxa_len = leg.coxa_length * SCALE;
-    let femur_len = leg.femur_length * SCALE;
-    let tibia_len = leg.tibia_length * SCALE;
-
-    // Base yaw: left legs point in -X direction (PI), right legs point in +X direction (0)
-    let base_yaw = if leg.location.x >= 0.0 { 0.0 } else { std::f32::consts::PI };
-    // Add mount angle (the physical angle the servo is mounted at)
-    // and the coxa servo angle (controlled by IK)
-    let mount_yaw = leg.mount_angle.to_radians();
-    let coxa_yaw = base_yaw + mount_yaw + leg.target_coxa_angle.to_radians();
-    let femur_pitch = leg.target_femur_angle.to_radians();
-    let tibia_pitch = -leg.target_tibia_angle.to_radians();
-
-    let forward = Vec3::new(coxa_yaw.cos(), 0.0, coxa_yaw.sin());
-    let up = Vec3::Y;
-
-    let coxa_end = anchor + forward * coxa_len;
-    let femur_dir = forward * femur_pitch.cos() + up * femur_pitch.sin();
-    let femur_end = coxa_end + femur_dir * femur_len;
-
-    let tibia_total_pitch = femur_pitch + tibia_pitch;
-    let tibia_dir = forward * tibia_total_pitch.cos() + up * tibia_total_pitch.sin();
-    let tibia_end = femur_end + tibia_dir * tibia_len;
-
-    [anchor, coxa_end, femur_end, tibia_end]
-}
-
-
-fn clear_body_children(body: Entity, commands: &mut Commands, children_query: &Query<&Children>) {
-    if let Ok(children) = children_query.get(body) {
-        for child in children.iter() {
-            commands.entity(child).despawn();
-        }
-    }
-}
-
-fn get_leg_mut(hexapod: &mut Hexapod, leg_id: LegId) -> &mut Leg {
-    match leg_id {
-        LegId::LeftFront => &mut hexapod.legs.left_front,
-        LegId::LeftMiddle => &mut hexapod.legs.left_middle,
-        LegId::LeftBack => &mut hexapod.legs.left_back,
-        LegId::RightFront => &mut hexapod.legs.right_front,
-        LegId::RightMiddle => &mut hexapod.legs.right_middle,
-        LegId::RightBack => &mut hexapod.legs.right_back,
-    }
+fn main() {
+    App::new()
+        .add_plugins(DefaultPlugins)
+        .add_plugins(RapierPhysicsPlugin::<NoUserData>::default())
+        .add_plugins(RapierDebugRenderPlugin::default())
+        .add_plugins((
+            camera::CameraPlugin,
+            camera::CameraSettingsPlugin,
+            camera::ScenePlugin,
+        ))
+        .add_plugins(HexapodPlugin)
+        .run();
 }

@@ -1,197 +1,316 @@
-use glam;
+//! Main Hexapod robot representation
+//!
+//! Provides a high-level interface for controlling a hexapod robot.
 
-pub struct Leg {
-    pub location: glam::Vec3,
-    /// The angle the coxa servo is mounted at, relative to straight out from body (in degrees)
-    /// 0 = pointing straight out, 45 = angled 45° forward, -45 = angled 45° backward
-    pub mount_angle: f32,
-    pub coxa_length: f32,
-    pub femur_length: f32,
-    pub tibia_length: f32,
-    pub coxa_angle: f32,
-    pub femur_angle: f32,
-    pub tibia_angle: f32,
-    pub target_coxa_angle: f32,
-    pub target_femur_angle: f32,
-    pub target_tibia_angle: f32,
-}
+use crate::config::{GaitConfig, HexapodConfig};
+use crate::gait::{GaitController, GaitType};
+use crate::leg::{create_legs, Leg, LegArray};
+use crate::types::{JointAngles, LegId, Pose, Vec3};
 
-#[derive(Clone, Copy, Debug)]
-pub enum Joint {
-    Coxa,
-    Femur,
-    Tibia,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum LegId {
-    LeftFront,
-    LeftMiddle,
-    LeftBack,
-    RightFront,
-    RightMiddle,
-    RightBack,
-}
-
-pub struct Legs {
-    pub left_front: Leg,
-    pub left_middle: Leg,
-    pub left_back: Leg,
-    pub right_front: Leg,
-    pub right_middle: Leg,
-    pub right_back: Leg,
-}
-
-pub struct Dimensions {
-    pub body_length: f32,
-    pub body_width: f32,
-    pub body_height: f32,
-
-}
-/// Represents a Hexapod robot with six legs and body dimensions
+/// Complete hexapod robot state and control
+#[derive(Clone, Debug)]
 pub struct Hexapod {
-    /// Legs of the hexapod
-    pub legs: Legs,
-    /// Dimensions of the hexapod body in mm
-    pub dimensions: Dimensions,
+    /// Robot configuration
+    pub config: HexapodConfig,
+    /// All six legs
+    pub legs: LegArray,
+    /// Body pose (position and rotation)
+    pub body_pose: Pose,
+    /// Gait controller
+    pub gait: GaitController,
+}
+
+impl Default for Hexapod {
+    fn default() -> Self {
+        Self::new(HexapodConfig::default())
+    }
 }
 
 impl Hexapod {
+    /// Create a new hexapod with given configuration
+    pub fn new(config: HexapodConfig) -> Self {
+        let legs = create_legs(config.leg_geometry, config.leg_mounts);
+        
+        Self {
+            config,
+            legs,
+            body_pose: Pose::IDENTITY,
+            gait: GaitController::default(),
+        }
+    }
+
+    /// Create with custom gait configuration
+    pub fn with_gait(mut self, gait_config: GaitConfig) -> Self {
+        self.gait.config = gait_config;
+        self
+    }
+
+    /// Create with specific gait type
+    pub fn with_gait_type(mut self, gait_type: GaitType) -> Self {
+        self.gait.set_gait_type(gait_type);
+        self
+    }
+
+    // =========================================================================
+    // Leg Access
+    // =========================================================================
+
+    /// Get a reference to a specific leg
+    pub fn leg(&self, id: LegId) -> &Leg {
+        &self.legs[id.index()]
+    }
+
+    /// Get a mutable reference to a specific leg
+    pub fn leg_mut(&mut self, id: LegId) -> &mut Leg {
+        &mut self.legs[id.index()]
+    }
+
+    /// Iterate over all legs
+    pub fn legs_iter(&self) -> impl Iterator<Item = &Leg> {
+        self.legs.iter()
+    }
+
+    /// Iterate over all legs mutably
+    pub fn legs_iter_mut(&mut self) -> impl Iterator<Item = &mut Leg> {
+        self.legs.iter_mut()
+    }
+
+    // =========================================================================
+    // Movement Control
+    // =========================================================================
+
+    /// Set walking velocity (body frame, normalized)
+    ///
+    /// - x: forward/backward (-1 to 1)
+    /// - y: left/right strafe (-1 to 1)
+    pub fn set_velocity(&mut self, forward: f32, strafe: f32) {
+        self.gait.set_velocity(Vec3::new(forward, strafe, 0.0));
+    }
+
+    /// Set turn rate (-1 to 1, positive = turn right)
+    pub fn set_turn(&mut self, turn: f32) {
+        self.gait.set_turn(turn);
+    }
+
+    /// Stop all movement
+    pub fn stop(&mut self) {
+        self.gait.set_velocity(Vec3::ZERO);
+        self.gait.set_turn(0.0);
+    }
+
+    /// Check if currently walking
+    pub fn is_walking(&self) -> bool {
+        self.gait.state.active
+    }
+
+    // =========================================================================
+    // Body Control
+    // =========================================================================
+
+    /// Set body position offset
+    pub fn set_body_position(&mut self, position: Vec3) {
+        self.body_pose.position = position;
+    }
+
+    /// Set body rotation (roll, pitch, yaw in degrees)
+    pub fn set_body_rotation(&mut self, roll: f32, pitch: f32, yaw: f32) {
+        self.body_pose.rotation = Vec3::new(roll, pitch, yaw);
+    }
+
+    /// Get current body pose
+    pub fn body_pose(&self) -> &Pose {
+        &self.body_pose
+    }
+
+    // =========================================================================
+    // Update Loop
+    // =========================================================================
+
+    /// Update the hexapod state
+    ///
+    /// Call this every frame with the time delta.
+    pub fn update(&mut self, dt: f32) {
+        // Update gait controller
+        self.gait.update(dt);
+        
+        // Update leg targets based on gait
+        for leg in &mut self.legs {
+            let default_pos = leg.default_foot_position(self.config.standing_height);
+            let target = self.gait.get_foot_target(leg.id, default_pos);
+            
+            // Apply body pose transformation
+            let transformed_target = self.body_pose.inverse_transform_point(target);
+            leg.set_foot_target(transformed_target);
+            
+            // Update leg state
+            leg.state.in_swing = !self.gait.is_leg_in_stance(leg.id);
+        }
+        
+        // Snap angles to target (no smoothing - legs should track targets exactly)
+        for leg in &mut self.legs {
+            leg.snap_to_target();
+        }
+    }
+
+    /// Update without gait (manual control mode)
+    pub fn update_manual(&mut self, lerp_factor: f32) {
+        for leg in &mut self.legs {
+            leg.update(lerp_factor);
+        }
+    }
+
+    // =========================================================================
+    // Direct Leg Control
+    // =========================================================================
+
+    /// Set foot target for a specific leg
+    pub fn set_foot_position(&mut self, leg_id: LegId, position: Vec3) {
+        self.leg_mut(leg_id).set_foot_target(position);
+    }
+
+    /// Set joint angles for a specific leg
+    pub fn set_leg_angles(&mut self, leg_id: LegId, angles: JointAngles) {
+        self.leg_mut(leg_id).set_angles(angles);
+    }
+
+    /// Get all joint angles for servo output
+    pub fn get_all_angles(&self) -> [JointAngles; 6] {
+        [
+            self.legs[0].state.angles,
+            self.legs[1].state.angles,
+            self.legs[2].state.angles,
+            self.legs[3].state.angles,
+            self.legs[4].state.angles,
+            self.legs[5].state.angles,
+        ]
+    }
+
+    /// Set all legs to standing position
+    pub fn stand(&mut self) {
+        for leg in &mut self.legs {
+            let pos = leg.default_foot_position(self.config.standing_height);
+            leg.set_foot_target(pos);
+            leg.snap_to_target();
+        }
+    }
+
+    // =========================================================================
+    // Gait Control
+    // =========================================================================
+
+    /// Set gait type
+    pub fn set_gait(&mut self, gait_type: GaitType) {
+        self.gait.set_gait_type(gait_type);
+    }
+
+    /// Set gait speed multiplier
+    pub fn set_gait_speed(&mut self, speed: f32) {
+        self.gait.config.speed = speed;
+    }
+
+    /// Set step parameters
+    pub fn set_step_params(&mut self, length: f32, height: f32) {
+        self.gait.config.step_length = length;
+        self.gait.config.step_height = height;
+    }
+}
+
+/// Builder for creating hexapods with custom configuration
+pub struct HexapodBuilder {
+    config: HexapodConfig,
+    gait_config: GaitConfig,
+    gait_type: GaitType,
+}
+
+impl Default for HexapodBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HexapodBuilder {
     pub fn new() -> Self {
-        // Body dimensions
-        let body_half_width = 50.0;  // Half of body width (X axis)
-        let body_half_length = 70.0; // Half of body length (Y axis)
-        
-        // Front/back legs attach at corners (45° from center)
-        // Using same distance from center as middle legs for consistency
-        let corner_offset_x = 50.0;  // X offset for corner legs
-        let corner_offset_y = 70.0;  // Y offset for corner legs
-        
-        Hexapod {
-            dimensions: Dimensions {
-                body_length: 140.0,
-                body_width: 100.0,
-                body_height: 16.0,
-            },
-            legs: Legs {
-                left_front: Leg {
-                    location: glam::Vec3::new(-corner_offset_x, corner_offset_y, 10.0),
-                    mount_angle: -45.0,  // Angled 45° forward-outward
-                    coxa_length: 45.0,
-                    femur_length: 60.0,
-                    tibia_length: 105.0,
-                    coxa_angle: 0.0,
-                    femur_angle: 0.0,
-                    tibia_angle: 0.0,
-                    target_coxa_angle: 0.0,
-                    target_femur_angle: 0.0,
-                    target_tibia_angle: 0.0,
-                },
-                right_front: Leg {
-                    location: glam::Vec3::new(corner_offset_x, corner_offset_y, 10.0),
-                    mount_angle: 45.0,  // Angled 45° forward-outward (mirrored for right side)
-                    coxa_length: 45.0,
-                    femur_length: 60.0,
-                    tibia_length: 105.0,
-                    coxa_angle: 0.0,
-                    femur_angle: 0.0,
-                    tibia_angle: 0.0,
-                    target_coxa_angle: 0.0,
-                    target_femur_angle: 0.0,
-                    target_tibia_angle: 0.0,
-                },
-                left_middle: Leg {
-                    location: glam::Vec3::new(-80.0, 0.0, 10.0),
-                    mount_angle: 0.0,  // Straight out
-                    coxa_length: 45.0,
-                    femur_length: 60.0,
-                    tibia_length: 105.0,
-                    coxa_angle: 0.0,
-                    femur_angle: 0.0,
-                    tibia_angle: 0.0,
-                    target_coxa_angle: 0.0,
-                    target_femur_angle: 0.0,
-                    target_tibia_angle: 0.0,
-                },
-                right_middle: Leg {
-                    location: glam::Vec3::new(80.0, 0.0, 10.0),
-                    mount_angle: 0.0,  // Straight out
-                    coxa_length: 45.0,
-                    femur_length: 60.0,
-                    tibia_length: 105.0,
-                    coxa_angle: 0.0,
-                    femur_angle: 0.0,
-                    tibia_angle: 0.0,
-                    target_coxa_angle: 0.0,
-                    target_femur_angle: 0.0,
-                    target_tibia_angle: 0.0,
-                },
-                left_back: Leg {
-                    location: glam::Vec3::new(-corner_offset_x, -corner_offset_y, 10.0),
-                    mount_angle: 45.0,  // Angled 45° backward-outward
-                    coxa_length: 45.0,
-                    femur_length: 60.0,
-                    tibia_length: 105.0,
-                    coxa_angle: 0.0,
-                    femur_angle: 0.0,
-                    tibia_angle: 0.0,
-                    target_coxa_angle: 0.0,
-                    target_femur_angle: 0.0,
-                    target_tibia_angle: 0.0,
-                },
-                right_back: Leg {
-                    location: glam::Vec3::new(corner_offset_x, -corner_offset_y, 10.0),
-                    mount_angle: -45.0,  // Angled 45° backward-outward (mirrored for right side)
-                    coxa_length: 45.0,
-                    femur_length: 60.0,
-                    tibia_length: 105.0,
-                    coxa_angle: 0.0,
-                    femur_angle: 0.0,
-                    tibia_angle: 0.0,
-                    target_coxa_angle: 0.0,
-                    target_femur_angle: 0.0,
-                    target_tibia_angle: 0.0,
-                },
-            },
+        Self {
+            config: HexapodConfig::default(),
+            gait_config: GaitConfig::default(),
+            gait_type: GaitType::Tripod,
         }
+    }
+
+    pub fn config(mut self, config: HexapodConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn gait_config(mut self, config: GaitConfig) -> Self {
+        self.gait_config = config;
+        self
+    }
+
+    pub fn gait_type(mut self, gait_type: GaitType) -> Self {
+        self.gait_type = gait_type;
+        self
+    }
+
+    pub fn standing_height(mut self, height: f32) -> Self {
+        self.config.standing_height = height;
+        self
+    }
+
+    pub fn step_length(mut self, length: f32) -> Self {
+        self.gait_config.step_length = length;
+        self
+    }
+
+    pub fn step_height(mut self, height: f32) -> Self {
+        self.gait_config.step_height = height;
+        self
+    }
+
+    pub fn speed(mut self, speed: f32) -> Self {
+        self.gait_config.speed = speed;
+        self
+    }
+
+    pub fn build(self) -> Hexapod {
+        Hexapod::new(self.config)
+            .with_gait(self.gait_config)
+            .with_gait_type(self.gait_type)
     }
 }
 
-impl Leg {
-    pub fn set_target_angles(&mut self, coxa: f32, femur: f32, tibia: f32) {
-        self.target_coxa_angle = coxa;
-        self.target_femur_angle = femur;
-        self.target_tibia_angle = tibia;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hexapod_creation() {
+        let hexapod = Hexapod::default();
+        assert_eq!(hexapod.legs.len(), 6);
     }
 
-    pub fn set_target_angle(&mut self, joint: Joint, angle: f32) {
-        match joint {
-            Joint::Coxa => self.target_coxa_angle = angle,
-            Joint::Femur => self.target_femur_angle = angle,
-            Joint::Tibia => self.target_tibia_angle = angle,
-        }
-    }
-}
-
-
-impl Hexapod {
-    pub fn get_current_legs_state(&self) -> &Legs {
-        &self.legs
-    }
-    pub fn set_legs_state(&mut self, new_legs: Legs) {
-        self.legs = new_legs;
+    #[test]
+    fn test_builder() {
+        let hexapod = HexapodBuilder::new()
+            .standing_height(80.0)
+            .step_length(50.0)
+            .gait_type(GaitType::Wave)
+            .build();
+        
+        assert_eq!(hexapod.config.standing_height, 80.0);
+        assert_eq!(hexapod.gait.config.step_length, 50.0);
+        assert_eq!(hexapod.gait.state.gait_type, GaitType::Wave);
     }
 
-    pub fn set_leg_target_angles(&mut self, leg: LegId, coxa: f32, femur: f32, tibia: f32) {
-        let target_leg = match leg {
-            LegId::LeftFront => &mut self.legs.left_front,
-            LegId::LeftMiddle => &mut self.legs.left_middle,
-            LegId::LeftBack => &mut self.legs.left_back,
-            LegId::RightFront => &mut self.legs.right_front,
-            LegId::RightMiddle => &mut self.legs.right_middle,
-            LegId::RightBack => &mut self.legs.right_back,
-        };
-
-        target_leg.set_target_angles(coxa, femur, tibia);
+    #[test]
+    fn test_movement() {
+        let mut hexapod = Hexapod::default();
+        hexapod.stand();
+        
+        hexapod.set_velocity(1.0, 0.0);
+        assert!(hexapod.is_walking());
+        
+        hexapod.stop();
+        assert!(!hexapod.is_walking());
     }
 }

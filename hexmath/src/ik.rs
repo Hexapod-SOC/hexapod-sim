@@ -1,135 +1,167 @@
-use glam::{Mat2, Vec3};
+//! Inverse Kinematics solver for hexapod legs
+//!
+//! Computes joint angles required to place the foot at a target position.
 
-use crate::hexapod::LegId;
+use crate::config::LegGeometry;
+use crate::types::{JointAngles, LegId, Vec3};
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LegAngles {
-    pub coxa: f32,
-    pub femur: f32,
-    pub tibia: f32,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Constraints {
-    pub coxa_length: f32,
-    pub femur_length: f32,
-    pub tibia_length: f32,
-    pub coxa_soffset: f32,
-    pub femur_soffset: f32,
-    pub tibia_soffset: f32,
-}
-
-pub struct SimpleIk {
-    c: Constraints,
-}
-
-impl SimpleIk {
-    pub fn new(constraints: Constraints) -> Self {
-        Self { c: constraints }
-    }
-
-    pub fn calc_pos_leg_angles(&self, leg: LegId, pos: Vec3) -> LegAngles {
-        let mut pos = pos;
-        let theta = 45_f32.to_radians();
-
-        match leg {
-            LegId::LeftFront | LegId::RightBack => {
-                let rot = Mat2::from_angle(theta);
-                let xy = rot.transpose() * glam::vec2(pos.x, pos.y);
-                pos.x = xy.x;
-                pos.y = xy.y;
-            }
-            LegId::LeftBack | LegId::RightFront => {
-                let rot = Mat2::from_angle(-theta);
-                let xy = rot.transpose() * glam::vec2(pos.x, pos.y);
-                pos.x = xy.x;
-                pos.y = xy.y;
-            }
-            _ => {}
-        }
-
-        let mut coxa_angle = pos.y.atan2(pos.x).to_degrees();
-        let horizontal_dist = (pos.x.powi(2) + pos.y.powi(2)).sqrt() - self.c.coxa_length;
-        let vertical_diag = (horizontal_dist.powi(2) + pos.z.powi(2)).sqrt();
-
-        let femur_angle = (vertical_diag.powi(2) + self.c.femur_length.powi(2)
-            - self.c.tibia_length.powi(2))
-            / (2.0 * vertical_diag * self.c.femur_length);
-        let femur_angle = femur_angle.acos().to_degrees()
-            - (-pos.z).atan2(horizontal_dist).to_degrees();
-
-        let tibia_angle = (self.c.femur_length.powi(2) + self.c.tibia_length.powi(2)
-            - vertical_diag.powi(2))
-            / (2.0 * self.c.femur_length * self.c.tibia_length);
-        let tibia_angle = tibia_angle.acos().to_degrees();
-
-        match leg {
-            LegId::RightBack | LegId::RightFront | LegId::RightMiddle => {}
-            LegId::LeftBack | LegId::LeftFront | LegId::LeftMiddle => coxa_angle = -coxa_angle,
-        }
-
-        LegAngles {
-            coxa: (-coxa_angle) + 90.0 + self.c.coxa_soffset,
-            femur: femur_angle + self.c.femur_soffset,
-            tibia: tibia_angle + self.c.tibia_soffset,
-        }
-    }
-
-    pub fn calc_pos_leg_angles_for_bevy(&self, leg: LegId, pos: Vec3) -> LegAngles {
-        let mut angles = self.calc_pos_leg_angles(leg, pos);
-        match leg {
-            LegId::LeftBack | LegId::RightBack => angles.coxa = angles.coxa + 45.0,
-            LegId::LeftFront | LegId::RightFront => angles.coxa = angles.coxa - 45.0,
-            _ => {}
-        }
-
-        LegAngles {
-            coxa: -angles.coxa,
-            femur: angles.femur,
-            tibia: angles.tibia,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct JointAngles {
-    pub coxa: f32,
-    pub femur: f32,
-    pub tibia: f32,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Geometry {
-    pub coxa_len: f32,
-    pub femur_len: f32,
-    pub tibia_len: f32,
-    pub coxa_attach_angle: f32,
-    pub femur_attach_angle: f32,
-    pub tibia_attach_angle: f32,
-}
-
+/// Clamp a value to a range
+#[inline]
 fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
     v.max(lo).min(hi)
 }
 
-pub fn ik_solve_leg(geom: Geometry, foot: Vec3) -> JointAngles {
+/// IK solver configuration
+#[derive(Clone, Copy, Debug)]
+pub struct IKConfig {
+    /// Leg geometry parameters
+    pub geometry: LegGeometry,
+    /// Mount angle of the leg (degrees)
+    pub mount_angle: f32,
+    /// Whether this is a left-side leg
+    pub is_left: bool,
+}
+
+impl IKConfig {
+    pub fn new(geometry: LegGeometry, mount_angle: f32, is_left: bool) -> Self {
+        Self {
+            geometry,
+            mount_angle,
+            is_left,
+        }
+    }
+}
+
+/// Solve inverse kinematics for a leg
+///
+/// Takes a foot position in the leg's local coordinate frame and returns
+/// the joint angles needed to reach that position.
+///
+/// # Coordinate Frame
+/// - X: forward (away from body center)
+/// - Y: left (perpendicular to X in horizontal plane)
+/// - Z: up (vertical)
+///
+/// # Arguments
+/// - `geometry`: Leg segment lengths and servo offsets
+/// - `foot`: Target foot position in leg-local frame (mm)
+///
+/// # Returns
+/// Joint angles in degrees
+pub fn solve_ik(geometry: &LegGeometry, foot: Vec3) -> JointAngles {
+    // Coxa angle: rotation in horizontal plane (XY plane)
     let coxa_angle = foot.y.atan2(foot.x).to_degrees();
-    let horizontal = (foot.x * foot.x + foot.y * foot.y).sqrt() - geom.coxa_len;
+    
+    // Horizontal distance from coxa joint to foot
+    let horizontal = foot.length_xy() - geometry.coxa_length;
+    
+    // Vertical distance (negative Z is down)
     let vertical = foot.z;
-
-    let l1 = geom.femur_len;
-    let l2 = geom.tibia_len;
+    
+    // Distance from femur joint to foot
     let dist = (horizontal * horizontal + vertical * vertical).sqrt();
-
-    let cos_knee = clamp((l1 * l1 + l2 * l2 - dist * dist) / (2.0 * l1 * l2), -1.0, 1.0);
+    
+    let l1 = geometry.femur_length;
+    let l2 = geometry.tibia_length;
+    
+    // Law of cosines for knee angle
+    let cos_knee = clamp(
+        (l1 * l1 + l2 * l2 - dist * dist) / (2.0 * l1 * l2),
+        -1.0,
+        1.0,
+    );
     let knee = (std::f32::consts::PI - cos_knee.acos()).to_degrees();
-
-    let cos_shoulder = clamp((l1 * l1 + dist * dist - l2 * l2) / (2.0 * l1 * dist.max(1e-6)), -1.0, 1.0);
+    
+    // Law of cosines for shoulder angle
+    let cos_shoulder = clamp(
+        (l1 * l1 + dist * dist - l2 * l2) / (2.0 * l1 * dist.max(1e-6)),
+        -1.0,
+        1.0,
+    );
     let shoulder = (vertical.atan2(horizontal) + cos_shoulder.acos()).to_degrees();
-
+    
     JointAngles {
-        coxa: coxa_angle + geom.coxa_attach_angle,
-        femur: shoulder + geom.femur_attach_angle,
-        tibia: knee + geom.tibia_attach_angle,
+        coxa: coxa_angle + geometry.coxa_offset,
+        femur: shoulder + geometry.femur_offset,
+        tibia: knee + geometry.tibia_offset,
+    }
+}
+
+/// Solve IK with leg-specific adjustments
+///
+/// Handles mount angle rotation automatically.
+/// The leg-local frame has X pointing outward from the body (perpendicular).
+pub fn solve_ik_for_leg(config: &IKConfig, foot_body_frame: Vec3) -> JointAngles {
+    // For left legs, we need to flip the X coordinate since they extend toward -X
+    // while the IK solver expects X pointing outward
+    let foot_adjusted = if config.is_left {
+        Vec3::new(-foot_body_frame.x, foot_body_frame.y, foot_body_frame.z)
+    } else {
+        foot_body_frame
+    };
+    
+    // Transform foot position from body frame to leg-local frame
+    // Rotate by negative mount angle to get into servo space
+    let foot_local = foot_adjusted.rotate_z(-config.mount_angle);
+    
+    // Solve IK in local frame
+    solve_ik(&config.geometry, foot_local)
+}
+
+/// Solve IK for a specific leg with full configuration
+///
+/// This is the main entry point for IK solving in the hexapod context.
+pub fn solve_leg_ik(
+    leg_id: LegId,
+    geometry: &LegGeometry,
+    mount_angle: f32,
+    foot_position: Vec3,
+) -> JointAngles {
+    let config = IKConfig::new(*geometry, mount_angle, leg_id.is_left());
+    solve_ik_for_leg(&config, foot_position)
+}
+
+/// Check if a foot position is reachable
+pub fn is_reachable(geometry: &LegGeometry, foot: Vec3) -> bool {
+    let horizontal = foot.length_xy() - geometry.coxa_length;
+    let vertical = foot.z;
+    let dist = (horizontal * horizontal + vertical * vertical).sqrt();
+    
+    let max_reach = geometry.femur_length + geometry.tibia_length;
+    let min_reach = (geometry.femur_length - geometry.tibia_length).abs();
+    
+    dist >= min_reach && dist <= max_reach
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_basic_ik() {
+        let geometry = LegGeometry::default();
+        
+        // Test a position directly in front of the leg
+        let foot = Vec3::new(geometry.working_reach(), 0.0, -50.0);
+        let angles = solve_ik(&geometry, foot);
+        
+        // Coxa should be roughly 0 for straight-ahead position
+        assert!(angles.coxa.abs() < 10.0);
+        // Femur and tibia should have positive angles
+        assert!(angles.femur > 0.0);
+        assert!(angles.tibia > 0.0);
+    }
+
+    #[test]
+    fn test_reachability() {
+        let geometry = LegGeometry::default();
+        
+        // Position too far should not be reachable
+        let far = Vec3::new(geometry.max_reach() + 50.0, 0.0, 0.0);
+        assert!(!is_reachable(&geometry, far));
+        
+        // Working reach should be reachable
+        let ok = Vec3::new(geometry.working_reach(), 0.0, -50.0);
+        assert!(is_reachable(&geometry, ok));
     }
 }

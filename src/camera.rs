@@ -1,5 +1,4 @@
 use bevy::{color::palettes::tailwind, prelude::*};
-use std::f32::consts::{FRAC_PI_4, PI};
 
 
 // Plugin that spawns the camera.
@@ -72,7 +71,7 @@ pub fn update_text(
 pub struct ScenePlugin;
 impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, (spawn_lights));
+        app.add_systems(Startup, spawn_lights);
     }
 }
 
