@@ -1,4 +1,5 @@
 mod camera;
+mod gait;
 
 use bevy::prelude::*;
 use bevy::input::gamepad::{GamepadConnection, GamepadEvent};
@@ -10,6 +11,8 @@ use hexmath::hexapod::{Hexapod, Leg, LegId};
 use hexmath::ik::{ik_solve_leg, Geometry};
 use glam::Vec3 as GlamVec3;
 
+use gait::{GaitConfig, GaitDisplayInfo, GaitType, get_leg_phase_offsets, calculate_leg_state, gait_input_system};
+
 const SCALE: f32 = 1.0 / 100.0; // scale from mm to bevy units (meters)
 
 #[derive(Resource)]
@@ -18,10 +21,7 @@ struct BodyEntity(Entity);
 #[derive(Resource)]
 struct WalkState {
     time: f32,
-    speed: f32,
-    step_length: f32,
-    step_height: f32,
-    base_height: f32,
+    phase: f32,  // Current phase in gait cycle (0.0 to 1.0)
     body_pos: Vec3,
     body_velocity: Vec3,
 }
@@ -59,12 +59,16 @@ fn main() {
         // Example code plugins
         .add_plugins((CameraPlugin, CameraSettingsPlugin, ScenePlugin))
         .init_resource::<InputState>()
+        .init_resource::<GaitConfig>()
+        .init_resource::<GaitDisplayInfo>()
         .add_systems(Startup, setup)
-        .add_systems(PostStartup, setup_follow_camera)
+        .add_systems(PostStartup, (setup_follow_camera, setup_gait_ui))
         .add_systems(Update, (
+            gait_input_system,
             handle_input_system,
             walk_and_render_system,
             camera_follow_system,
+            update_gait_ui,
         ).chain())
         .run();
 }
@@ -99,6 +103,54 @@ fn camera_follow_system(
         
         // Look at the hexapod
         camera_transform.look_at(walk.body_pos, Vec3::Y);
+    }
+}
+
+/// Marker component for gait UI text
+#[derive(Component)]
+struct GaitUiText;
+
+/// Setup the gait display UI
+fn setup_gait_ui(mut commands: Commands) {
+    commands.spawn((
+        Text::new(""),
+        TextFont {
+            font_size: 20.0,
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(10.0),
+            left: Val::Px(10.0),
+            ..default()
+        },
+        GaitUiText,
+    ));
+}
+
+/// Update the gait UI display
+fn update_gait_ui(
+    gait_config: Res<GaitConfig>,
+    display_info: Res<GaitDisplayInfo>,
+    mut query: Query<&mut Text, With<GaitUiText>>,
+) {
+    if let Ok(mut text) = query.single_mut() {
+        **text = format!(
+            "Gait: {} (1/2/3/4 or Tab to switch)\n\
+             Legs: {}/6 enabled\n\
+             Disabled: {}\n\
+             Speed: {:.1}x\n\
+             \n\
+             Controls:\n\
+             1=Tripod 2=Tetrapod 3=Wave 4=Ripple\n\
+             WASD - Move | QE - Turn\n\
+             F1-F6 - Toggle legs",
+            display_info.current_gait_name,
+            display_info.enabled_legs,
+            display_info.disabled_legs_list,
+            gait_config.speed,
+        );
     }
 }
 
@@ -246,10 +298,7 @@ fn setup(
     commands.insert_resource(BodyEntity(body));
     commands.insert_resource(WalkState {
         time: 0.0,
-        speed: 1.5,
-        step_length: 30.0,
-        step_height: 30.0,
-        base_height,
+        phase: 0.0,
         body_pos: Vec3::new(0.0, body_height, 0.0),
         body_velocity: Vec3::ZERO,
     });
@@ -297,6 +346,7 @@ fn create_checkerboard(
 fn walk_and_render_system(
     time: Res<Time>,
     input_state: Res<InputState>,
+    gait_config: Res<GaitConfig>,
     mut walk: ResMut<WalkState>,
     mut hexapod: ResMut<HexapodState>,
     body: Res<BodyEntity>,
@@ -314,11 +364,13 @@ fn walk_and_render_system(
     
     // Only advance walk cycle if there's input
     if is_moving {
-        walk.time += dt * walk.speed * move_magnitude.max(input_state.turn.abs());
+        let effective_speed = move_magnitude.max(input_state.turn.abs());
+        walk.phase = (walk.phase + dt * gait_config.speed * effective_speed) % 1.0;
+        walk.time += dt * gait_config.speed * effective_speed;
     }
 
-    let tripod_a = [LegId::LeftFront, LegId::RightMiddle, LegId::LeftBack];
-    let tripod_b = [LegId::RightFront, LegId::LeftMiddle, LegId::RightBack];
+    // Get phase offsets for current gait type
+    let phase_offsets = get_leg_phase_offsets(gait_config.gait_type, &gait_config.disabled_legs);
 
     // Ground level
     let ground_level = 0.0;
@@ -328,30 +380,55 @@ fn walk_and_render_system(
     let mut body_push = Vec3::ZERO;
     let mut stance_count = 0;
 
-    // First pass: update leg IK targets
-    for (leg_id, phase_offset) in tripod_a
-        .into_iter()
-        .map(|id| (id, 0.0))
-        .chain(tripod_b.into_iter().map(|id| (id, std::f32::consts::PI)))
-    {
-        let phase = walk.time + phase_offset;
-        let swing = phase.sin().max(0.0); // 0 = stance, >0 = swing
+    // Process each leg
+    for (leg_id, phase_offset) in phase_offsets {
+        let is_enabled = gait_config.is_leg_enabled(leg_id);
         
-        // Base stride from walk cycle
-        let stride_amount = phase.cos() * walk.step_length;
+        // Calculate leg's gait state
+        let leg_state = calculate_leg_state(
+            walk.phase,
+            phase_offset,
+            gait_config.duty_factor,
+            is_enabled,
+        );
+        
+        // Calculate stride based on gait state
+        let (stride_offset, height_offset) = if is_enabled {
+            if leg_state.is_swing {
+                // Swing phase: smooth motion from back to front
+                let t = leg_state.swing_progress;
+                let swing_curve = (t * std::f32::consts::PI).sin(); // Smooth sine curve for height
+                let stride_curve = t * 2.0 - 1.0; // Linear front-to-back
+                
+                let stride = stride_curve * gait_config.step_length * 0.5;
+                let height = swing_curve * gait_config.step_height;
+                (stride, height)
+            } else {
+                // Stance phase: foot moves backward relative to body
+                let stance_progress = (walk.phase + phase_offset) % 1.0;
+                let swing_duration = 1.0 - gait_config.duty_factor;
+                let stance_normalized = (stance_progress - swing_duration) / gait_config.duty_factor;
+                
+                // Foot pushes from front to back during stance
+                let stride = (0.5 - stance_normalized) * gait_config.step_length;
+                (stride, 0.0)
+            }
+        } else {
+            // Disabled leg: keep in neutral stance position
+            (0.0, 0.0)
+        };
         
         // Calculate world-frame movement direction from input
-        // Forward is along body's facing direction, strafe is perpendicular
         let move_dir_forward = input_state.move_forward;
         let move_dir_strafe = input_state.move_strafe;
         
-        // For turning, we add differential to left vs right legs
+        // For turning, add differential to left vs right legs
         let is_left = matches!(leg_id, LegId::LeftFront | LegId::LeftMiddle | LegId::LeftBack);
         let turn_differential = if is_left { -input_state.turn } else { input_state.turn };
         
         // Combine forward movement with turn differential
-        let effective_stride = stride_amount * (move_dir_forward + turn_differential * 0.5);
-        let strafe_stride = stride_amount * move_dir_strafe;
+        let effective_stride = stride_offset * (move_dir_forward + turn_differential * 0.5);
+        let strafe_stride = stride_offset * move_dir_strafe;
         
         // Left legs face opposite direction
         let effective_stride = if is_left { -effective_stride } else { effective_stride };
@@ -364,7 +441,6 @@ fn walk_and_render_system(
         let mount_rad = leg.mount_angle.to_radians();
         
         // Combine forward stride and strafe into leg-local coordinates
-        // Forward stride affects Y, strafe affects how we rotate into local frame
         let stride_local_x = effective_stride * mount_rad.sin() + strafe_stride * mount_rad.cos();
         let stride_local_y = effective_stride * mount_rad.cos() - strafe_stride * mount_rad.sin();
         
@@ -372,7 +448,7 @@ fn walk_and_render_system(
         let foot = GlamVec3::new(
             leg.coxa_length + reach + stride_local_x,
             stride_local_y,
-            walk.base_height + walk.step_height * swing,
+            gait_config.base_height + height_offset,
         );
 
         let geom = Geometry {
@@ -387,13 +463,14 @@ fn walk_and_render_system(
         let angles = ik_solve_leg(geom, foot);
         leg.set_target_angles(angles.coxa, angles.femur, angles.tibia);
         
-        // If foot is in stance, calculate body push
-        if swing < 0.1 && is_moving {
-            let stride_velocity = -phase.sin() * walk.step_length * walk.speed;
+        // If foot is in stance and enabled, calculate body push
+        if !leg_state.is_swing && is_enabled && is_moving {
+            let phase_velocity = gait_config.speed * move_magnitude.max(input_state.turn.abs());
+            let stride_velocity = -phase_velocity * gait_config.step_length;
             
             // Push in the direction we're trying to move
             let push_forward = -stride_velocity * input_state.move_forward;
-            let push_strafe = stride_velocity * input_state.move_strafe;  // Positive for correct left/right
+            let push_strafe = stride_velocity * input_state.move_strafe;
             
             body_push.z += push_forward * SCALE;
             body_push.x += push_strafe * SCALE;
@@ -413,18 +490,24 @@ fn walk_and_render_system(
         (&hexapod.0.legs.right_back, LegId::RightBack),
     ];
     
+    let phase_offsets_map: std::collections::HashMap<_, _> = phase_offsets.iter().cloned().collect();
+    
     for (leg, leg_id) in &all_legs {
-        let phase_offset = match leg_id {
-            LegId::LeftFront | LegId::RightMiddle | LegId::LeftBack => 0.0,
-            _ => std::f32::consts::PI,
-        };
-        let phase = walk.time + phase_offset;
-        let swing = phase.sin().max(0.0);
+        if !gait_config.is_leg_enabled(*leg_id) {
+            continue;
+        }
         
-        // Only consider stance feet (swing < threshold)
-        if swing < 0.1 {
+        let phase_offset = phase_offsets_map.get(leg_id).copied().unwrap_or(0.0);
+        let leg_state = calculate_leg_state(
+            walk.phase,
+            phase_offset,
+            gait_config.duty_factor,
+            true,
+        );
+        
+        // Only consider stance feet
+        if !leg_state.is_swing {
             let joints = compute_leg_joints(leg);
-            // joints[3].y is the foot's vertical offset from body in Bevy coords
             stance_foot_heights.push(joints[3].y);
         }
     }
