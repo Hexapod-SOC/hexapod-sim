@@ -28,6 +28,12 @@ struct WalkState {
 #[derive(Resource)]
 struct HexapodState(Hexapod);
 
+/// Marker component for the camera that follows the hexapod
+#[derive(Component)]
+struct FollowCamera {
+    offset: Vec3,  // Offset from target (x, y, z) where y is height
+}
+
 
 
 
@@ -39,8 +45,42 @@ fn main() {
         // Example code plugins
         .add_plugins((CameraPlugin, CameraSettingsPlugin, ScenePlugin))
         .add_systems(Startup, setup)
-    .add_systems(Update, walk_and_render_system)
+        .add_systems(PostStartup, setup_follow_camera)
+        .add_systems(Update, (walk_and_render_system, camera_follow_system))
         .run();
+}
+
+/// Setup the camera to follow the hexapod
+fn setup_follow_camera(
+    mut commands: Commands,
+    camera_query: Query<Entity, With<Camera3d>>,
+) {
+    if let Ok(camera_entity) = camera_query.single() {
+        commands.entity(camera_entity).insert(FollowCamera {
+            offset: Vec3::new(-2.5, 4.5, 9.0), // Camera offset from hexapod
+        });
+    }
+}
+
+/// System to make camera follow the hexapod
+fn camera_follow_system(
+    walk: Res<WalkState>,
+    mut camera_query: Query<(&mut Transform, &FollowCamera), With<Camera3d>>,
+) {
+    if let Ok((mut camera_transform, follow)) = camera_query.single_mut() {
+        // Follow hexapod's X and Z position, keep camera's own height offset
+        let target_pos = Vec3::new(
+            walk.body_pos.x + follow.offset.x,
+            follow.offset.y,  // Keep fixed height
+            walk.body_pos.z + follow.offset.z,
+        );
+        
+        // Smoothly interpolate camera position
+        camera_transform.translation = camera_transform.translation.lerp(target_pos, 0.1);
+        
+        // Look at the hexapod
+        camera_transform.look_at(walk.body_pos, Vec3::Y);
+    }
 }
 
 /// this component indicates what entities should rotate
