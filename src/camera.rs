@@ -1,8 +1,4 @@
-use bevy::{
-    camera_controller::free_camera::{FreeCamera, FreeCameraState},
-    color::palettes::tailwind,
-    prelude::*,
-};
+use bevy::{color::palettes::tailwind, prelude::*};
 use std::f32::consts::{FRAC_PI_4, PI};
 
 
@@ -17,16 +13,7 @@ impl Plugin for CameraPlugin {
 pub fn spawn_camera(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(-2.5, 4.5, 9.0).looking_at(Vec3::ZERO, Vec3::Y),        // This component stores all camera settings and state, which is used by the FreeCameraPlugin to
-        // control it. These properties can be changed at runtime, but beware the controller system is
-        // constantly using and modifying those values unless the enabled field is false.
-        FreeCamera {
-            sensitivity: 0.2,
-            friction: 25.0,
-            walk_speed: 3.0,
-            run_speed: 9.0,
-            ..default()
-        },
+        Transform::from_xyz(-2.5, 4.5, 9.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 }
 
@@ -35,14 +22,14 @@ pub struct CameraSettingsPlugin;
 impl Plugin for CameraSettingsPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(PostStartup, spawn_text)
-            .add_systems(Update, (update_camera_settings, update_text));
+            .add_systems(Update, update_text);
     }
 }
 
 #[derive(Component)]
 pub struct InfoText;
 
-pub fn spawn_text(mut commands: Commands, free_camera_query: Query<&FreeCamera>) {
+pub fn spawn_text(mut commands: Commands) {
     commands.spawn((
         Node {
             position_type: PositionType::Absolute,
@@ -50,10 +37,7 @@ pub fn spawn_text(mut commands: Commands, free_camera_query: Query<&FreeCamera>)
             left: px(12),
             ..default()
         },
-        children![Text::new(format!(
-            "{}",
-            free_camera_query.single().unwrap()
-        ))],
+        children![Text::new("Camera: Fixed".to_string())],
     ));
     commands.spawn((
         Node {
@@ -62,12 +46,7 @@ pub fn spawn_text(mut commands: Commands, free_camera_query: Query<&FreeCamera>)
             left: px(12),
             ..default()
         },
-        children![Text::new(concat![
-            "Z/X: decrease/increase sensitivity\n",
-            "C/V: decrease/increase friction\n",
-            "F/G: decrease/increase scroll factor\n",
-            "B: enable/disable controller",
-        ]),],
+        children![Text::new("Free camera disabled"),],
     ));
 
     // Mutable text marked with component
@@ -82,53 +61,11 @@ pub fn spawn_text(mut commands: Commands, free_camera_query: Query<&FreeCamera>)
     ));
 }
 
-pub fn update_camera_settings(
-    mut camera_query: Query<(&mut FreeCamera, &mut FreeCameraState)>,
-    input: Res<ButtonInput<KeyCode>>,
-) {
-    let (mut free_camera, mut free_camera_state) = camera_query.single_mut().unwrap();
-
-    if input.pressed(KeyCode::KeyZ) {
-        free_camera.sensitivity = (free_camera.sensitivity - 0.005).max(0.005);
-    }
-    if input.pressed(KeyCode::KeyX) {
-        free_camera.sensitivity += 0.005;
-    }
-    if input.pressed(KeyCode::KeyC) {
-        free_camera.friction = (free_camera.friction - 0.2).max(0.0);
-    }
-    if input.pressed(KeyCode::KeyV) {
-        free_camera.friction += 0.2;
-    }
-    if input.pressed(KeyCode::KeyF) {
-        free_camera.scroll_factor = (free_camera.scroll_factor - 0.02).max(0.02);
-    }
-    if input.pressed(KeyCode::KeyG) {
-        free_camera.scroll_factor += 0.02;
-    }
-    if input.just_pressed(KeyCode::KeyB) {
-        free_camera_state.enabled = !free_camera_state.enabled;
-    }
-}
-
 pub fn update_text(
     mut text_query: Query<&mut Text, With<InfoText>>,
-    camera_query: Query<(&FreeCamera, &FreeCameraState)>,
 ) {
     let mut text = text_query.single_mut().unwrap();
-
-    let (free_camera, free_camera_state) = camera_query.single().unwrap();
-
-    text.0 = format!(
-        "Enabled: {},\nSensitivity: {:.03}\nFriction: {:.01}\nScroll factor: {:.02}\nWalk Speed: {:.02}\nRun Speed: {:.02}\nSpeed: {:.02}",
-        free_camera_state.enabled,
-        free_camera.sensitivity,
-        free_camera.friction,
-        free_camera.scroll_factor,
-        free_camera.walk_speed,
-        free_camera.run_speed,
-        free_camera_state.velocity.length(),
-    );
+    text.0 = "Camera: Fixed".to_string();
 }
 
 // Plugin that spawns the scene and lighting.

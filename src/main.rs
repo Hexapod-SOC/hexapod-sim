@@ -1,7 +1,10 @@
 mod camera;
 
+use bevy::prelude::*;
+use bevy_asset::RenderAssetUsages;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use camera::{CameraPlugin, CameraSettingsPlugin, ScenePlugin};
-use bevy::{camera_controller::free_camera::FreeCameraPlugin, prelude::*};
+use bevy_rapier3d::prelude::*;
 use hexmath::hexapod::{Hexapod, Leg, LegId};
 use hexmath::ik::{ik_solve_leg, Geometry};
 use glam::Vec3 as GlamVec3;
@@ -18,16 +21,21 @@ struct WalkState {
     step_length: f32,
     step_height: f32,
     base_height: f32,
+    body_pos: Vec3,
+    body_velocity: Vec3,
 }
 
 #[derive(Resource)]
 struct HexapodState(Hexapod);
 
+
+
+
 fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
-        // Plugin that enables FreeCamera functionality
-        .add_plugins(FreeCameraPlugin)
+        .add_plugins(RapierPhysicsPlugin::<NoUserData>::default())
+        .add_plugins(RapierDebugRenderPlugin::default())
         // Example code plugins
         .add_plugins((CameraPlugin, CameraSettingsPlugin, ScenePlugin))
         .add_systems(Startup, setup)
@@ -51,6 +59,7 @@ fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     let cube_handle = meshes.add(Cuboid::new(2.0, 2.0, 2.0));
     let cube_material_handle = materials.add(StandardMaterial {
@@ -58,28 +67,35 @@ fn setup(
         ..default()
     });
 
-    // circular base
+    // platform
+    let platform_radius = 14.0;
+    let platform_thickness = 0.1;
+    let checker = create_checkerboard(&mut images, 8, 8, 64, Color::srgb(0.9, 0.9, 0.9), Color::srgb(0.2, 0.2, 0.2));
+    let platform_material = materials.add(StandardMaterial {
+        base_color_texture: Some(checker),
+        perceptual_roughness: 0.9,
+        ..default()
+    });
     commands.spawn((
-        Mesh3d(meshes.add(Circle::new(14.0))),
-        MeshMaterial3d(materials.add(Color::WHITE)),
-        Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
+        Mesh3d(meshes.add(Cuboid::new(
+            platform_radius * 2.0,
+            platform_thickness,
+            platform_radius * 2.0,
+        ))),
+        MeshMaterial3d(platform_material),
+        Transform::from_xyz(0.0, -platform_thickness * 0.5, 0.0),
+        RigidBody::Fixed,
+        Collider::cuboid(platform_radius, platform_thickness * 0.5, platform_radius),
+        Friction::coefficient(1.0),
+        Restitution::coefficient(0.0),
     ));
 
-    // parent cube
-    commands.spawn((
-        Mesh3d(cube_handle.clone()),
-        MeshMaterial3d(cube_material_handle.clone()),
-        Transform::from_xyz(0.0, 0.0, 1.0),
-        Rotator,
-        children![(
-            // child cube
-            Mesh3d(cube_handle),
-            MeshMaterial3d(cube_material_handle.clone()),
-            Transform::from_xyz(0.0, 0.0, 3.0),
-        )],
-    ));
+
 
     let hexapod = Hexapod::new();
+
+    let base_height = -70.0;
+    let body_height = (-base_height * SCALE).max(0.2);
 
     let body = commands
         .spawn((
@@ -89,7 +105,7 @@ fn setup(
                 hexapod.dimensions.body_length * SCALE,
             ))),
             MeshMaterial3d(materials.add(Color::srgb_u8(124, 144, 255))),
-            Transform::from_xyz(0.0, 10.0, 0.0),
+            Transform::from_xyz(0.0, body_height, 0.0),
         ))
         .id();
 
@@ -101,9 +117,49 @@ fn setup(
         speed: 1.5,
         step_length: 30.0,
         step_height: 30.0,
-        base_height: -70.0,
+        base_height,
+        body_pos: Vec3::new(0.0, body_height, 0.0),
+        body_velocity: Vec3::ZERO,
     });
     commands.insert_resource(HexapodState(hexapod));
+}
+
+fn create_checkerboard(
+    images: &mut Assets<Image>,
+    squares_x: u32,
+    squares_y: u32,
+    pixels_per_square: u32,
+    light: Color,
+    dark: Color,
+) -> Handle<Image> {
+    let width = squares_x * pixels_per_square;
+    let height = squares_y * pixels_per_square;
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+
+    for y in 0..height {
+        for x in 0..width {
+            let sx = x / pixels_per_square;
+            let sy = y / pixels_per_square;
+            let use_light = (sx + sy) % 2 == 0;
+            let color = if use_light { light } else { dark };
+            let [r, g, b, a] = color.to_srgba().to_u8_array();
+            data.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+
+    let image = Image::new_fill(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+    );
+
+    images.add(image)
 }
 
 fn walk_and_render_system(
@@ -115,23 +171,44 @@ fn walk_and_render_system(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     children_query: Query<&Children>,
+    mut body_query: Query<&mut Transform>,
 ) {
-    walk.time += time.delta_secs() * walk.speed;
+    let dt = time.delta_secs();
+    walk.time += dt * walk.speed;
 
     let tripod_a = [LegId::LeftFront, LegId::RightMiddle, LegId::LeftBack];
     let tripod_b = [LegId::RightFront, LegId::LeftMiddle, LegId::RightBack];
 
+    // Ground level
+    let ground_level = 0.0;
+    let foot_radius = 0.03; // Small offset so feet don't clip into ground
+
+    // Track body movement from stance legs
+    let mut body_push_z = 0.0;
+    let mut stance_count = 0;
+
+    // First pass: update leg IK targets
     for (leg_id, phase_offset) in tripod_a
         .into_iter()
         .map(|id| (id, 0.0))
         .chain(tripod_b.into_iter().map(|id| (id, std::f32::consts::PI)))
     {
         let phase = walk.time + phase_offset;
-        let swing = phase.sin().max(0.0);
+        let swing = phase.sin().max(0.0); // 0 = stance, >0 = swing
+        
+        // Stride: forward/backward foot position relative to body
         let stride = phase.cos() * walk.step_length;
+        
+        // Check if this is a left-side leg (need to mirror stride for proper walking)
+        let is_left = matches!(leg_id, LegId::LeftFront | LegId::LeftMiddle | LegId::LeftBack);
+        // Left legs face opposite direction, so their "forward" in local coords is flipped
+        let stride = if is_left { -stride } else { stride };
 
         let leg = get_leg_mut(&mut hexapod.0, leg_id);
         let reach = leg.femur_length * 0.6 + leg.tibia_length * 0.4;
+        
+        // Foot target in leg-local coordinates
+        // X = outward from body, Y = forward/back, Z = up/down (negative = down)
         let foot = GlamVec3::new(
             leg.coxa_length + reach,
             stride,
@@ -149,6 +226,68 @@ fn walk_and_render_system(
 
         let angles = ik_solve_leg(geom, foot);
         leg.set_target_angles(angles.coxa, angles.femur, angles.tibia);
+        
+        // If foot is in stance (on ground), it pushes the body
+        // Stance phase: swing < 0.1, meaning foot is on ground
+        // The foot's velocity relative to body = d(stride)/dt = -sin(phase) * step_length * speed
+        // When foot moves backward relative to body (negative velocity), body moves forward
+        if swing < 0.1 {
+            let stride_velocity = -phase.sin() * walk.step_length * walk.speed;
+            // Body moves opposite to foot's relative motion
+            // foot moving back (-velocity) = body moving forward (+z)
+            body_push_z += -stride_velocity * SCALE;
+            stance_count += 1;
+        }
+    }
+
+    // Second pass: find where stance feet end up, to determine body height
+    let mut stance_foot_heights: Vec<f32> = Vec::new();
+    
+    let all_legs = [
+        (&hexapod.0.legs.left_front, LegId::LeftFront),
+        (&hexapod.0.legs.left_middle, LegId::LeftMiddle),
+        (&hexapod.0.legs.left_back, LegId::LeftBack),
+        (&hexapod.0.legs.right_front, LegId::RightFront),
+        (&hexapod.0.legs.right_middle, LegId::RightMiddle),
+        (&hexapod.0.legs.right_back, LegId::RightBack),
+    ];
+    
+    for (leg, leg_id) in &all_legs {
+        let phase_offset = match leg_id {
+            LegId::LeftFront | LegId::RightMiddle | LegId::LeftBack => 0.0,
+            _ => std::f32::consts::PI,
+        };
+        let phase = walk.time + phase_offset;
+        let swing = phase.sin().max(0.0);
+        
+        // Only consider stance feet (swing < threshold)
+        if swing < 0.1 {
+            let joints = compute_leg_joints(leg);
+            // joints[3].y is the foot's vertical offset from body in Bevy coords
+            stance_foot_heights.push(joints[3].y);
+        }
+    }
+
+    // Calculate body height so lowest stance foot touches ground
+    let body_height = if !stance_foot_heights.is_empty() {
+        let lowest_foot_offset = stance_foot_heights.iter().cloned().fold(f32::INFINITY, f32::min);
+        // Body height = ground level - lowest foot offset + small gap
+        ground_level - lowest_foot_offset + foot_radius
+    } else {
+        walk.body_pos.y // Keep current height if no feet on ground
+    };
+
+    // Move body based on stance feet pushing
+    // Average the push from all stance feet
+    if stance_count > 0 {
+        let avg_push = body_push_z / stance_count as f32;
+        walk.body_pos.z += avg_push * dt;
+    }
+    walk.body_pos.y = body_height;
+
+    // Update body transform
+    if let Ok(mut transform) = body_query.get_mut(body.0) {
+        transform.translation = walk.body_pos;
     }
 
     clear_body_children(body.0, &mut commands, &children_query);
@@ -171,38 +310,16 @@ fn render_legs(
         let joint_mesh_handle = meshes.add(Sphere::new(joint_radius));
 
         let mut spawn_leg_from_angles = |leg: &Leg| {
-            let anchor = Vec3::new(
-                leg.location.x * SCALE,
-                leg.location.z * SCALE,
-                leg.location.y * SCALE,
-            );
-
-            let coxa_len = leg.coxa_length * SCALE;
-            let femur_len = leg.femur_length * SCALE;
-            let tibia_len = leg.tibia_length * SCALE;
-
-            let base_yaw = if leg.location.x >= 0.0 { 0.0 } else { std::f32::consts::PI };
-            let coxa_yaw = base_yaw + leg.target_coxa_angle.to_radians();
-            let femur_pitch = leg.target_femur_angle.to_radians();
-            let tibia_pitch = -leg.target_tibia_angle.to_radians();
-
-            let forward = Vec3::new(coxa_yaw.cos(), 0.0, coxa_yaw.sin());
-            let up = Vec3::Y;
-
-            let coxa_end = anchor + forward * coxa_len;
-            let femur_dir = forward * femur_pitch.cos() + up * femur_pitch.sin();
-            let femur_end = coxa_end + femur_dir * femur_len;
-
-            let tibia_total_pitch = femur_pitch + tibia_pitch;
-            let tibia_dir = forward * tibia_total_pitch.cos() + up * tibia_total_pitch.sin();
-            let tibia_end = femur_end + tibia_dir * tibia_len;
-
-            let all_joints = [anchor, coxa_end, femur_end, tibia_end];
-            for joint in all_joints {
+            let all_joints = compute_leg_joints(leg);
+            let anchor = all_joints[0];
+            let coxa_end = all_joints[1];
+            let femur_end = all_joints[2];
+            let tibia_end = all_joints[3];
+            for joint in all_joints.iter() {
                 parent.spawn((
                     Mesh3d(joint_mesh_handle.clone()),
                     MeshMaterial3d(materials.add(joint_color)),
-                    Transform::from_translation(joint),
+                    Transform::from_translation(*joint),
                 ));
             }
 
@@ -244,6 +361,39 @@ fn render_legs(
         }
     });
 }
+
+
+
+fn compute_leg_joints(leg: &Leg) -> [Vec3; 4] {
+    let anchor = Vec3::new(
+        leg.location.x * SCALE,
+        leg.location.z * SCALE,
+        leg.location.y * SCALE,
+    );
+
+    let coxa_len = leg.coxa_length * SCALE;
+    let femur_len = leg.femur_length * SCALE;
+    let tibia_len = leg.tibia_length * SCALE;
+
+    let base_yaw = if leg.location.x >= 0.0 { 0.0 } else { std::f32::consts::PI };
+    let coxa_yaw = base_yaw + leg.target_coxa_angle.to_radians();
+    let femur_pitch = leg.target_femur_angle.to_radians();
+    let tibia_pitch = -leg.target_tibia_angle.to_radians();
+
+    let forward = Vec3::new(coxa_yaw.cos(), 0.0, coxa_yaw.sin());
+    let up = Vec3::Y;
+
+    let coxa_end = anchor + forward * coxa_len;
+    let femur_dir = forward * femur_pitch.cos() + up * femur_pitch.sin();
+    let femur_end = coxa_end + femur_dir * femur_len;
+
+    let tibia_total_pitch = femur_pitch + tibia_pitch;
+    let tibia_dir = forward * tibia_total_pitch.cos() + up * tibia_total_pitch.sin();
+    let tibia_end = femur_end + tibia_dir * tibia_len;
+
+    [anchor, coxa_end, femur_end, tibia_end]
+}
+
 
 fn clear_body_children(body: Entity, commands: &mut Commands, children_query: &Query<&Children>) {
     if let Ok(children) = children_query.get(body) {
