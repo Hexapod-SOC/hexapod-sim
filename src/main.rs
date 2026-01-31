@@ -1,6 +1,7 @@
 mod camera;
 
 use bevy::prelude::*;
+use bevy::input::gamepad::{GamepadConnection, GamepadEvent};
 use bevy_asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use camera::{CameraPlugin, CameraSettingsPlugin, ScenePlugin};
@@ -25,6 +26,19 @@ struct WalkState {
     body_velocity: Vec3,
 }
 
+/// Input state from controller or keyboard
+#[derive(Resource, Default)]
+struct InputState {
+    /// Forward/backward movement (-1 to 1)
+    move_forward: f32,
+    /// Left/right strafe (-1 to 1)
+    move_strafe: f32,
+    /// Turn left/right (-1 to 1)
+    turn: f32,
+    /// Current body rotation (yaw) in radians
+    body_yaw: f32,
+}
+
 #[derive(Resource)]
 struct HexapodState(Hexapod);
 
@@ -44,9 +58,14 @@ fn main() {
         .add_plugins(RapierDebugRenderPlugin::default())
         // Example code plugins
         .add_plugins((CameraPlugin, CameraSettingsPlugin, ScenePlugin))
+        .init_resource::<InputState>()
         .add_systems(Startup, setup)
         .add_systems(PostStartup, setup_follow_camera)
-        .add_systems(Update, (walk_and_render_system, camera_follow_system))
+        .add_systems(Update, (
+            handle_input_system,
+            walk_and_render_system,
+            camera_follow_system,
+        ).chain())
         .run();
 }
 
@@ -81,6 +100,79 @@ fn camera_follow_system(
         // Look at the hexapod
         camera_transform.look_at(walk.body_pos, Vec3::Y);
     }
+}
+
+/// Handle gamepad and keyboard input for controlling the hexapod
+fn handle_input_system(
+    time: Res<Time>,
+    gamepads: Query<&Gamepad>,
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mut input_state: ResMut<InputState>,
+) {
+    let dt = time.delta_secs();
+    
+    // Reset input
+    let mut forward = 0.0;
+    let mut strafe = 0.0;
+    let mut turn = 0.0;
+    
+    // Try to get gamepad input first
+    for gamepad in gamepads.iter() {
+        // Left stick for movement
+        if let Some(left_stick_y) = gamepad.get(GamepadAxis::LeftStickY) {
+            forward = left_stick_y;
+        }
+        if let Some(left_stick_x) = gamepad.get(GamepadAxis::LeftStickX) {
+            strafe = left_stick_x;
+        }
+        
+        // Right stick X for turning
+        if let Some(right_stick_x) = gamepad.get(GamepadAxis::RightStickX) {
+            turn = right_stick_x;
+        }
+        
+        // Triggers can also be used for turning
+        let left_trigger = gamepad.get(GamepadAxis::LeftZ).unwrap_or(0.0);
+        let right_trigger = gamepad.get(GamepadAxis::RightZ).unwrap_or(0.0);
+        if turn.abs() < 0.1 {
+            turn = right_trigger - left_trigger;
+        }
+    }
+    
+    // Keyboard fallback (WASD + QE for turning)
+    if forward.abs() < 0.1 && strafe.abs() < 0.1 && turn.abs() < 0.1 {
+        if keyboard.pressed(KeyCode::KeyW) {
+            forward = 1.0;
+        }
+        if keyboard.pressed(KeyCode::KeyS) {
+            forward = -1.0;
+        }
+        if keyboard.pressed(KeyCode::KeyA) {
+            strafe = -1.0;
+        }
+        if keyboard.pressed(KeyCode::KeyD) {
+            strafe = 1.0;
+        }
+        if keyboard.pressed(KeyCode::KeyQ) {
+            turn = -1.0;
+        }
+        if keyboard.pressed(KeyCode::KeyE) {
+            turn = 1.0;
+        }
+    }
+    
+    // Apply deadzone
+    if forward.abs() < 0.1 { forward = 0.0; }
+    if strafe.abs() < 0.1 { strafe = 0.0; }
+    if turn.abs() < 0.15 { turn = 0.0; }
+    
+    input_state.move_forward = forward;
+    input_state.move_strafe = strafe;
+    input_state.turn = turn;
+    
+    // Update body yaw based on turn input
+    let turn_speed = 1.5; // radians per second
+    input_state.body_yaw += turn * turn_speed * dt;
 }
 
 /// this component indicates what entities should rotate
@@ -204,6 +296,7 @@ fn create_checkerboard(
 
 fn walk_and_render_system(
     time: Res<Time>,
+    input_state: Res<InputState>,
     mut walk: ResMut<WalkState>,
     mut hexapod: ResMut<HexapodState>,
     body: Res<BodyEntity>,
@@ -214,7 +307,15 @@ fn walk_and_render_system(
     mut body_query: Query<&mut Transform>,
 ) {
     let dt = time.delta_secs();
-    walk.time += dt * walk.speed;
+    
+    // Calculate movement magnitude from input
+    let move_magnitude = (input_state.move_forward.powi(2) + input_state.move_strafe.powi(2)).sqrt();
+    let is_moving = move_magnitude > 0.1 || input_state.turn.abs() > 0.1;
+    
+    // Only advance walk cycle if there's input
+    if is_moving {
+        walk.time += dt * walk.speed * move_magnitude.max(input_state.turn.abs());
+    }
 
     let tripod_a = [LegId::LeftFront, LegId::RightMiddle, LegId::LeftBack];
     let tripod_b = [LegId::RightFront, LegId::LeftMiddle, LegId::RightBack];
@@ -224,7 +325,7 @@ fn walk_and_render_system(
     let foot_radius = 0.03; // Small offset so feet don't clip into ground
 
     // Track body movement from stance legs
-    let mut body_push_z = 0.0;
+    let mut body_push = Vec3::ZERO;
     let mut stance_count = 0;
 
     // First pass: update leg IK targets
@@ -236,30 +337,38 @@ fn walk_and_render_system(
         let phase = walk.time + phase_offset;
         let swing = phase.sin().max(0.0); // 0 = stance, >0 = swing
         
-        // Stride: forward/backward foot position relative to body (in world frame)
-        let stride_world = phase.cos() * walk.step_length;
+        // Base stride from walk cycle
+        let stride_amount = phase.cos() * walk.step_length;
         
-        // Check if this is a left-side leg (need to mirror stride for proper walking)
+        // Calculate world-frame movement direction from input
+        // Forward is along body's facing direction, strafe is perpendicular
+        let move_dir_forward = input_state.move_forward;
+        let move_dir_strafe = input_state.move_strafe;
+        
+        // For turning, we add differential to left vs right legs
         let is_left = matches!(leg_id, LegId::LeftFront | LegId::LeftMiddle | LegId::LeftBack);
-        // Left legs face opposite direction, so their "forward" in local coords is flipped
-        let stride_world = if is_left { -stride_world } else { stride_world };
+        let turn_differential = if is_left { -input_state.turn } else { input_state.turn };
+        
+        // Combine forward movement with turn differential
+        let effective_stride = stride_amount * (move_dir_forward + turn_differential * 0.5);
+        let strafe_stride = stride_amount * move_dir_strafe;
+        
+        // Left legs face opposite direction
+        let effective_stride = if is_left { -effective_stride } else { effective_stride };
+        let strafe_stride = if is_left { strafe_stride } else { -strafe_stride };
 
         let leg = get_leg_mut(&mut hexapod.0, leg_id);
         let reach = leg.femur_length * 0.6 + leg.tibia_length * 0.4;
         
         // Convert world-frame stride to leg-local frame
-        // The leg's mount angle rotates its local coordinate system
-        // We need to counter-rotate the stride direction
         let mount_rad = leg.mount_angle.to_radians();
-        // In leg local coords: X = outward, Y = perpendicular to outward (in horizontal plane)
-        // For a leg with mount_angle, we need to rotate the world stride into leg coords
-        // World forward (Z in bevy) maps to leg Y when mount_angle = 0
-        // With mount angle, we need to account for the rotation
-        let stride_local_x = stride_world * mount_rad.sin();  // Component along leg's outward direction
-        let stride_local_y = stride_world * mount_rad.cos();  // Component perpendicular (forward in leg frame)
+        
+        // Combine forward stride and strafe into leg-local coordinates
+        // Forward stride affects Y, strafe affects how we rotate into local frame
+        let stride_local_x = effective_stride * mount_rad.sin() + strafe_stride * mount_rad.cos();
+        let stride_local_y = effective_stride * mount_rad.cos() - strafe_stride * mount_rad.sin();
         
         // Foot target in leg-local coordinates
-        // X = outward from body, Y = forward/back in leg frame, Z = up/down (negative = down)
         let foot = GlamVec3::new(
             leg.coxa_length + reach + stride_local_x,
             stride_local_y,
@@ -278,15 +387,16 @@ fn walk_and_render_system(
         let angles = ik_solve_leg(geom, foot);
         leg.set_target_angles(angles.coxa, angles.femur, angles.tibia);
         
-        // If foot is in stance (on ground), it pushes the body
-        // Stance phase: swing < 0.1, meaning foot is on ground
-        // The foot's velocity relative to body = d(stride)/dt = -sin(phase) * step_length * speed
-        // When foot moves backward relative to body (negative velocity), body moves forward
-        if swing < 0.1 {
+        // If foot is in stance, calculate body push
+        if swing < 0.1 && is_moving {
             let stride_velocity = -phase.sin() * walk.step_length * walk.speed;
-            // Body moves opposite to foot's relative motion
-            // foot moving back (-velocity) = body moving forward (+z)
-            body_push_z += -stride_velocity * SCALE;
+            
+            // Push in the direction we're trying to move
+            let push_forward = -stride_velocity * input_state.move_forward;
+            let push_strafe = stride_velocity * input_state.move_strafe;  // Positive for correct left/right
+            
+            body_push.z += push_forward * SCALE;
+            body_push.x += push_strafe * SCALE;
             stance_count += 1;
         }
     }
@@ -328,17 +438,24 @@ fn walk_and_render_system(
         walk.body_pos.y // Keep current height if no feet on ground
     };
 
-    // Move body based on stance feet pushing
-    // Average the push from all stance feet
-    if stance_count > 0 {
-        let avg_push = body_push_z / stance_count as f32;
-        walk.body_pos.z += avg_push * dt;
+    // Move body based on stance feet pushing (in world coordinates, rotated by body yaw)
+    if stance_count > 0 && is_moving {
+        let avg_push = body_push / stance_count as f32;
+        
+        // Rotate push by body yaw to get world movement
+        let yaw = input_state.body_yaw;
+        let world_push_x = avg_push.x * yaw.cos() - avg_push.z * yaw.sin();
+        let world_push_z = avg_push.x * yaw.sin() + avg_push.z * yaw.cos();
+        
+        walk.body_pos.x += world_push_x * dt;
+        walk.body_pos.z += world_push_z * dt;
     }
     walk.body_pos.y = body_height;
 
-    // Update body transform
+    // Update body transform with position and rotation
     if let Ok(mut transform) = body_query.get_mut(body.0) {
         transform.translation = walk.body_pos;
+        transform.rotation = Quat::from_rotation_y(input_state.body_yaw);
     }
 
     clear_body_children(body.0, &mut commands, &children_query);
