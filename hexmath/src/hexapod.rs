@@ -2,6 +2,9 @@ use glam;
 
 pub struct Leg {
     pub location: glam::Vec3,
+    /// The angle the coxa servo is mounted at, relative to straight out from body (in degrees)
+    /// 0 = pointing straight out, 45 = angled 45° forward, -45 = angled 45° backward
+    pub mount_angle: f32,
     pub coxa_length: f32,
     pub femur_length: f32,
     pub tibia_length: f32,
@@ -55,6 +58,15 @@ pub struct Hexapod {
 
 impl Hexapod {
     pub fn new() -> Self {
+        // Body dimensions
+        let body_half_width = 50.0;  // Half of body width (X axis)
+        let body_half_length = 70.0; // Half of body length (Y axis)
+        
+        // Front/back legs attach at corners (45° from center)
+        // Using same distance from center as middle legs for consistency
+        let corner_offset_x = 50.0;  // X offset for corner legs
+        let corner_offset_y = 70.0;  // Y offset for corner legs
+        
         Hexapod {
             dimensions: Dimensions {
                 body_length: 140.0,
@@ -63,7 +75,8 @@ impl Hexapod {
             },
             legs: Legs {
                 left_front: Leg {
-                    location: glam::Vec3::new(-60.0, 90.0, 10.0),
+                    location: glam::Vec3::new(-corner_offset_x, corner_offset_y, 10.0),
+                    mount_angle: -45.0,  // Angled 45° forward-outward
                     coxa_length: 45.0,
                     femur_length: 60.0,
                     tibia_length: 105.0,
@@ -75,7 +88,8 @@ impl Hexapod {
                     target_tibia_angle: 0.0,
                 },
                 right_front: Leg {
-                    location: glam::Vec3::new(60.0, 90.0, 10.0),
+                    location: glam::Vec3::new(corner_offset_x, corner_offset_y, 10.0),
+                    mount_angle: 45.0,  // Angled 45° forward-outward (mirrored for right side)
                     coxa_length: 45.0,
                     femur_length: 60.0,
                     tibia_length: 105.0,
@@ -88,6 +102,7 @@ impl Hexapod {
                 },
                 left_middle: Leg {
                     location: glam::Vec3::new(-80.0, 0.0, 10.0),
+                    mount_angle: 0.0,  // Straight out
                     coxa_length: 45.0,
                     femur_length: 60.0,
                     tibia_length: 105.0,
@@ -100,6 +115,7 @@ impl Hexapod {
                 },
                 right_middle: Leg {
                     location: glam::Vec3::new(80.0, 0.0, 10.0),
+                    mount_angle: 0.0,  // Straight out
                     coxa_length: 45.0,
                     femur_length: 60.0,
                     tibia_length: 105.0,
@@ -111,7 +127,8 @@ impl Hexapod {
                     target_tibia_angle: 0.0,
                 },
                 left_back: Leg {
-                    location: glam::Vec3::new(-60.0, -90.0, 10.0),
+                    location: glam::Vec3::new(-corner_offset_x, -corner_offset_y, 10.0),
+                    mount_angle: 45.0,  // Angled 45° backward-outward
                     coxa_length: 45.0,
                     femur_length: 60.0,
                     tibia_length: 105.0,
@@ -123,7 +140,8 @@ impl Hexapod {
                     target_tibia_angle: 0.0,
                 },
                 right_back: Leg {
-                    location: glam::Vec3::new(60.0, -90.0, 10.0),
+                    location: glam::Vec3::new(corner_offset_x, -corner_offset_y, 10.0),
+                    mount_angle: -45.0,  // Angled 45° backward-outward (mirrored for right side)
                     coxa_length: 45.0,
                     femur_length: 60.0,
                     tibia_length: 105.0,

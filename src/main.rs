@@ -236,22 +236,33 @@ fn walk_and_render_system(
         let phase = walk.time + phase_offset;
         let swing = phase.sin().max(0.0); // 0 = stance, >0 = swing
         
-        // Stride: forward/backward foot position relative to body
-        let stride = phase.cos() * walk.step_length;
+        // Stride: forward/backward foot position relative to body (in world frame)
+        let stride_world = phase.cos() * walk.step_length;
         
         // Check if this is a left-side leg (need to mirror stride for proper walking)
         let is_left = matches!(leg_id, LegId::LeftFront | LegId::LeftMiddle | LegId::LeftBack);
         // Left legs face opposite direction, so their "forward" in local coords is flipped
-        let stride = if is_left { -stride } else { stride };
+        let stride_world = if is_left { -stride_world } else { stride_world };
 
         let leg = get_leg_mut(&mut hexapod.0, leg_id);
         let reach = leg.femur_length * 0.6 + leg.tibia_length * 0.4;
         
+        // Convert world-frame stride to leg-local frame
+        // The leg's mount angle rotates its local coordinate system
+        // We need to counter-rotate the stride direction
+        let mount_rad = leg.mount_angle.to_radians();
+        // In leg local coords: X = outward, Y = perpendicular to outward (in horizontal plane)
+        // For a leg with mount_angle, we need to rotate the world stride into leg coords
+        // World forward (Z in bevy) maps to leg Y when mount_angle = 0
+        // With mount angle, we need to account for the rotation
+        let stride_local_x = stride_world * mount_rad.sin();  // Component along leg's outward direction
+        let stride_local_y = stride_world * mount_rad.cos();  // Component perpendicular (forward in leg frame)
+        
         // Foot target in leg-local coordinates
-        // X = outward from body, Y = forward/back, Z = up/down (negative = down)
+        // X = outward from body, Y = forward/back in leg frame, Z = up/down (negative = down)
         let foot = GlamVec3::new(
-            leg.coxa_length + reach,
-            stride,
+            leg.coxa_length + reach + stride_local_x,
+            stride_local_y,
             walk.base_height + walk.step_height * swing,
         );
 
@@ -415,8 +426,12 @@ fn compute_leg_joints(leg: &Leg) -> [Vec3; 4] {
     let femur_len = leg.femur_length * SCALE;
     let tibia_len = leg.tibia_length * SCALE;
 
+    // Base yaw: left legs point in -X direction (PI), right legs point in +X direction (0)
     let base_yaw = if leg.location.x >= 0.0 { 0.0 } else { std::f32::consts::PI };
-    let coxa_yaw = base_yaw + leg.target_coxa_angle.to_radians();
+    // Add mount angle (the physical angle the servo is mounted at)
+    // and the coxa servo angle (controlled by IK)
+    let mount_yaw = leg.mount_angle.to_radians();
+    let coxa_yaw = base_yaw + mount_yaw + leg.target_coxa_angle.to_radians();
     let femur_pitch = leg.target_femur_angle.to_radians();
     let tibia_pitch = -leg.target_tibia_angle.to_radians();
 
