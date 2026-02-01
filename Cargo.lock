@@ -2572,12 +2572,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glam"
-version = "0.31.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74a4d85559e2637d3d839438b5b3d75c31e655276f9544d72475c36b92fabbed"
-
-[[package]]
 name = "glob"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2775,7 +2769,8 @@ dependencies = [
  "bevy",
  "bevy_asset",
  "bevy_rapier3d",
- "glam 0.31.0",
+ "glam 0.30.10",
+ "hexgait",
  "hexmath",
 ]
 
@@ -2797,10 +2792,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
+name = "hexgait"
+version = "0.1.0"
+dependencies = [
+ "glam 0.30.10",
+ "hexmath",
+]
+
+[[package]]
 name = "hexmath"
 version = "0.1.0"
 dependencies = [
- "glam 0.31.0",
+ "glam 0.30.10",
 ]
 
 [[package]]

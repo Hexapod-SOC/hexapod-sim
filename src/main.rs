@@ -7,36 +7,34 @@ use bevy_asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use camera::{CameraPlugin, CameraSettingsPlugin, ScenePlugin};
 use bevy_rapier3d::prelude::*;
-use hexmath::hexapod::{Hexapod, Leg, LegId};
-use hexmath::ik::{ik_solve_leg, Geometry};
-use glam::Vec3 as GlamVec3;
-
-use gait::{GaitConfig, GaitDisplayInfo, GaitType, get_leg_phase_offsets, calculate_leg_state, gait_input_system};
+use hexgait::{compute_leg_joints, step_hexapod, GaitConfig, InputState, WalkState};
+use hexmath::hexapod::{Hexapod, Leg};
+use gait::{GaitDisplayInfo, gait_input_system};
 
 const SCALE: f32 = 1.0 / 100.0; // scale from mm to bevy units (meters)
 
 #[derive(Resource)]
 struct BodyEntity(Entity);
 
-#[derive(Resource)]
-struct WalkState {
-    time: f32,
-    phase: f32,  // Current phase in gait cycle (0.0 to 1.0)
-    body_pos: Vec3,
-    body_velocity: Vec3,
+#[derive(Resource, Default, Clone, Debug)]
+struct InputStateRes(InputState);
+
+#[derive(Resource, Clone, Debug)]
+struct WalkStateRes(WalkState);
+
+impl Default for WalkStateRes {
+    fn default() -> Self {
+        Self(WalkState::default())
+    }
 }
 
-/// Input state from controller or keyboard
-#[derive(Resource, Default)]
-struct InputState {
-    /// Forward/backward movement (-1 to 1)
-    move_forward: f32,
-    /// Left/right strafe (-1 to 1)
-    move_strafe: f32,
-    /// Turn left/right (-1 to 1)
-    turn: f32,
-    /// Current body rotation (yaw) in radians
-    body_yaw: f32,
+#[derive(Resource, Clone, Debug)]
+struct GaitConfigRes(GaitConfig);
+
+impl Default for GaitConfigRes {
+    fn default() -> Self {
+        Self(GaitConfig::default())
+    }
 }
 
 #[derive(Resource)]
@@ -65,8 +63,8 @@ fn main() {
         .add_plugins(RapierDebugRenderPlugin::default())
         // Example code plugins
         .add_plugins((CameraPlugin, CameraSettingsPlugin, ScenePlugin))
-        .init_resource::<InputState>()
-        .init_resource::<GaitConfig>()
+        .init_resource::<InputStateRes>()
+        .init_resource::<GaitConfigRes>()
         .init_resource::<GaitDisplayInfo>()
         .insert_resource(SimulationSpeed { value: 1.0, min: 0.1, max: 2.0 })
         .add_systems(Startup, setup)
@@ -100,22 +98,22 @@ fn setup_follow_camera(
 
 /// System to make camera follow the hexapod
 fn camera_follow_system(
-    walk: Res<WalkState>,
+    walk: Res<WalkStateRes>,
     mut camera_query: Query<(&mut Transform, &FollowCamera), With<Camera3d>>,
 ) {
     if let Ok((mut camera_transform, follow)) = camera_query.single_mut() {
         // Follow hexapod's X and Z position, keep camera's own height offset
         let target_pos = Vec3::new(
-            walk.body_pos.x + follow.offset.x,
+            walk.0.body_pos.x + follow.offset.x,
             follow.offset.y,  // Keep fixed height
-            walk.body_pos.z + follow.offset.z,
+            walk.0.body_pos.z + follow.offset.z,
         );
         
         // Smoothly interpolate camera position
         camera_transform.translation = camera_transform.translation.lerp(target_pos, 0.1);
         
         // Look at the hexapod
-        camera_transform.look_at(walk.body_pos, Vec3::Y);
+        camera_transform.look_at(walk.0.body_pos, Vec3::Y);
     }
 }
 
@@ -228,7 +226,7 @@ fn setup_speed_ui(mut commands: Commands) {
 
 /// Update the gait UI display
 fn update_gait_ui(
-    gait_config: Res<GaitConfig>,
+    gait_config: Res<GaitConfigRes>,
     display_info: Res<GaitDisplayInfo>,
     mut query: Query<&mut Text, With<GaitUiText>>,
 ) {
@@ -251,19 +249,19 @@ fn update_gait_ui(
             display_info.current_gait_name,
             display_info.enabled_legs,
             display_info.disabled_legs_list,
-            gait_config.speed,
-            gait_config.step_length,
-            gait_config.step_height,
-            gait_config.base_height,
-            gait_config.duty_factor,
-            gait_config.body_push_gain,
+            gait_config.0.speed,
+            gait_config.0.step_length,
+            gait_config.0.step_height,
+            gait_config.0.base_height,
+            gait_config.0.duty_factor,
+            gait_config.0.body_push_gain,
         );
     }
 }
 
 fn handle_gait_tuning_input(
     keyboard: Res<ButtonInput<KeyCode>>,
-    mut gait_config: ResMut<GaitConfig>,
+    mut gait_config: ResMut<GaitConfigRes>,
 ) {
     const STEP_LEN_STEP: f32 = 5.0;
     const STEP_H_STEP: f32 = 2.0;
@@ -273,45 +271,45 @@ fn handle_gait_tuning_input(
     const GAIT_SPEED_STEP: f32 = 0.1;
 
     if keyboard.just_pressed(KeyCode::KeyZ) {
-        gait_config.step_length = (gait_config.step_length - STEP_LEN_STEP).max(5.0);
+        gait_config.0.step_length = (gait_config.0.step_length - STEP_LEN_STEP).max(5.0);
     }
     if keyboard.just_pressed(KeyCode::KeyX) {
-        gait_config.step_length = (gait_config.step_length + STEP_LEN_STEP).min(120.0);
+        gait_config.0.step_length = (gait_config.0.step_length + STEP_LEN_STEP).min(120.0);
     }
 
     if keyboard.just_pressed(KeyCode::KeyC) {
-        gait_config.step_height = (gait_config.step_height - STEP_H_STEP).max(1.0);
+        gait_config.0.step_height = (gait_config.0.step_height - STEP_H_STEP).max(1.0);
     }
     if keyboard.just_pressed(KeyCode::KeyV) {
-        gait_config.step_height = (gait_config.step_height + STEP_H_STEP).min(80.0);
+        gait_config.0.step_height = (gait_config.0.step_height + STEP_H_STEP).min(80.0);
     }
 
     if keyboard.just_pressed(KeyCode::KeyB) {
-        gait_config.base_height = (gait_config.base_height - BASE_H_STEP).max(-120.0);
+        gait_config.0.base_height = (gait_config.0.base_height - BASE_H_STEP).max(-120.0);
     }
     if keyboard.just_pressed(KeyCode::KeyN) {
-        gait_config.base_height = (gait_config.base_height + BASE_H_STEP).min(-10.0);
+        gait_config.0.base_height = (gait_config.0.base_height + BASE_H_STEP).min(-10.0);
     }
 
     if keyboard.just_pressed(KeyCode::KeyG) {
-        gait_config.duty_factor = (gait_config.duty_factor - DUTY_STEP).clamp(0.2, 0.95);
+        gait_config.0.duty_factor = (gait_config.0.duty_factor - DUTY_STEP).clamp(0.2, 0.95);
     }
     if keyboard.just_pressed(KeyCode::KeyH) {
-        gait_config.duty_factor = (gait_config.duty_factor + DUTY_STEP).clamp(0.2, 0.95);
+        gait_config.0.duty_factor = (gait_config.0.duty_factor + DUTY_STEP).clamp(0.2, 0.95);
     }
 
     if keyboard.just_pressed(KeyCode::KeyJ) {
-        gait_config.body_push_gain = (gait_config.body_push_gain - PUSH_STEP).clamp(0.1, 10.0);
+        gait_config.0.body_push_gain = (gait_config.0.body_push_gain - PUSH_STEP).clamp(0.1, 10.0);
     }
     if keyboard.just_pressed(KeyCode::KeyK) {
-        gait_config.body_push_gain = (gait_config.body_push_gain + PUSH_STEP).clamp(0.1, 10.0);
+        gait_config.0.body_push_gain = (gait_config.0.body_push_gain + PUSH_STEP).clamp(0.1, 10.0);
     }
 
     if keyboard.just_pressed(KeyCode::Comma) {
-        gait_config.speed = (gait_config.speed - GAIT_SPEED_STEP).clamp(0.1, 5.0);
+        gait_config.0.speed = (gait_config.0.speed - GAIT_SPEED_STEP).clamp(0.1, 5.0);
     }
     if keyboard.just_pressed(KeyCode::Period) {
-        gait_config.speed = (gait_config.speed + GAIT_SPEED_STEP).clamp(0.1, 5.0);
+        gait_config.0.speed = (gait_config.0.speed + GAIT_SPEED_STEP).clamp(0.1, 5.0);
     }
 }
 
@@ -425,7 +423,7 @@ fn handle_input_system(
     gamepads: Query<&Gamepad>,
     keyboard: Res<ButtonInput<KeyCode>>,
     sim_speed: Res<SimulationSpeed>,
-    mut input_state: ResMut<InputState>,
+    mut input_state: ResMut<InputStateRes>,
 ) {
     let dt = time.delta_secs() * sim_speed.value;
     
@@ -484,13 +482,13 @@ fn handle_input_system(
     if strafe.abs() < 0.1 { strafe = 0.0; }
     if turn.abs() < 0.15 { turn = 0.0; }
     
-    input_state.move_forward = forward;
-    input_state.move_strafe = strafe;
-    input_state.turn = turn;
+    input_state.0.move_forward = forward;
+    input_state.0.move_strafe = strafe;
+    input_state.0.turn = turn;
     
     // Update body yaw based on turn input
     let turn_speed = 1.5; // radians per second
-    input_state.body_yaw += turn * turn_speed * dt;
+    input_state.0.body_yaw += turn * turn_speed * dt;
 }
 
 /// this component indicates what entities should rotate
@@ -562,12 +560,12 @@ fn setup(
     render_legs(body, &hexapod, &mut commands, &mut meshes, &mut materials);
 
     commands.insert_resource(BodyEntity(body));
-    commands.insert_resource(WalkState {
+    commands.insert_resource(WalkStateRes(WalkState {
         time: 0.0,
         phase: 0.0,
         body_pos: Vec3::new(0.0, body_height, 0.0),
         body_velocity: Vec3::ZERO,
-    });
+    }));
     commands.insert_resource(HexapodState(hexapod));
 }
 
@@ -611,10 +609,10 @@ fn create_checkerboard(
 
 fn walk_and_render_system(
     time: Res<Time>,
-    input_state: Res<InputState>,
-    gait_config: Res<GaitConfig>,
+    input_state: Res<InputStateRes>,
+    gait_config: Res<GaitConfigRes>,
     sim_speed: Res<SimulationSpeed>,
-    mut walk: ResMut<WalkState>,
+    mut walk: ResMut<WalkStateRes>,
     mut hexapod: ResMut<HexapodState>,
     body: Res<BodyEntity>,
     mut commands: Commands,
@@ -624,198 +622,21 @@ fn walk_and_render_system(
     mut body_query: Query<&mut Transform>,
 ) {
     let dt = time.delta_secs() * sim_speed.value;
-    
-    // Calculate movement magnitude from input
-    let move_magnitude = (input_state.move_forward.powi(2) + input_state.move_strafe.powi(2)).sqrt();
-    let is_moving = move_magnitude > 0.1 || input_state.turn.abs() > 0.1;
-    
-    // Only advance walk cycle if there's input
-    if is_moving {
-        let effective_speed = move_magnitude.max(input_state.turn.abs());
-        walk.phase = (walk.phase + dt * gait_config.speed * effective_speed) % 1.0;
-        walk.time += dt * gait_config.speed * effective_speed;
-    }
 
-    // Get phase offsets for current gait type
-    let phase_offsets = get_leg_phase_offsets(gait_config.gait_type, &gait_config.disabled_legs);
+    let _ = step_hexapod(
+        &mut hexapod.0,
+        &mut walk.0,
+        &input_state.0,
+        &gait_config.0,
+        dt,
+        SCALE,
+        0.0,
+        0.03,
+    );
 
-    // Ground level
-    let ground_level = 0.0;
-    let foot_radius = 0.03; // Small offset so feet don't clip into ground
-
-    // Track body movement from stance legs
-    let mut body_push = Vec3::ZERO;
-    let mut stance_count = 0;
-
-    // Process each leg
-    for (leg_id, phase_offset) in phase_offsets {
-        let is_enabled = gait_config.is_leg_enabled(leg_id);
-        
-        // Calculate leg's gait state
-        let duty_factor = match gait_config.gait_type {
-            GaitType::Ripple => 0.83,
-            _ => gait_config.duty_factor,
-        };
-
-        let leg_state = calculate_leg_state(
-            walk.phase,
-            phase_offset,
-            duty_factor,
-            is_enabled,
-        );
-        
-        // Calculate stride based on gait state
-        let (stride_offset, height_offset) = if is_enabled {
-            if leg_state.is_swing {
-                // Swing phase: smooth motion from back to front
-                let t = leg_state.swing_progress.clamp(0.0, 1.0);
-                let swing_curve = (t * std::f32::consts::PI).sin();
-                let stride_ease = (1.0 - (t * std::f32::consts::PI).cos()) * 0.5; // 0..1
-
-                let stride = (-0.5 + stride_ease) * gait_config.step_length;
-                let height = swing_curve * gait_config.step_height;
-                (stride, height)
-            } else {
-                // Stance phase: foot moves backward relative to body
-                let stance_progress = (walk.phase + phase_offset) % 1.0;
-                let swing_duration = 1.0 - duty_factor;
-                let stance_normalized = ((stance_progress - swing_duration) / duty_factor).clamp(0.0, 1.0);
-
-                let stance_ease = (1.0 - (stance_normalized * std::f32::consts::PI).cos()) * 0.5; // 0..1
-                let stride = (0.5 - stance_ease) * gait_config.step_length;
-                (stride, 0.0)
-            }
-        } else {
-            // Disabled leg: keep in neutral stance position
-            (0.0, 0.0)
-        };
-        
-        // Calculate world-frame movement direction from input
-        let move_dir_forward = input_state.move_forward;
-        let move_dir_strafe = input_state.move_strafe;
-        
-        // For turning, add differential to left vs right legs
-        let is_left = matches!(leg_id, LegId::LeftFront | LegId::LeftMiddle | LegId::LeftBack);
-        let turn_differential = if is_left { -input_state.turn } else { input_state.turn };
-        
-        // Combine forward movement with turn differential
-        let effective_stride = stride_offset * (move_dir_forward + turn_differential * 0.5);
-        let strafe_stride = stride_offset * move_dir_strafe;
-        
-        // Left legs face opposite direction
-        let effective_stride = if is_left { -effective_stride } else { effective_stride };
-        let strafe_stride = if is_left { strafe_stride } else { -strafe_stride };
-
-        let leg = get_leg_mut(&mut hexapod.0, leg_id);
-        let reach = leg.femur_length * 0.6 + leg.tibia_length * 0.4;
-        
-        // Convert world-frame stride to leg-local frame
-        let mount_rad = leg.mount_angle.to_radians();
-        
-        // Combine forward stride and strafe into leg-local coordinates
-        let stride_local_x = effective_stride * mount_rad.sin() + strafe_stride * mount_rad.cos();
-        let stride_local_y = effective_stride * mount_rad.cos() - strafe_stride * mount_rad.sin();
-        
-        // Foot target in leg-local coordinates
-        let foot = GlamVec3::new(
-            leg.coxa_length + reach + stride_local_x,
-            stride_local_y,
-            gait_config.base_height + height_offset,
-        );
-
-        let geom = Geometry {
-            coxa_len: leg.coxa_length,
-            femur_len: leg.femur_length,
-            tibia_len: leg.tibia_length,
-            coxa_attach_angle: 0.0,
-            femur_attach_angle: 0.0,
-            tibia_attach_angle: 0.0,
-        };
-
-        let angles = ik_solve_leg(geom, foot);
-        leg.set_target_angles(angles.coxa, angles.femur, angles.tibia);
-        
-        // If foot is in stance and enabled, calculate body push
-        if !leg_state.is_swing && is_enabled && is_moving {
-            let phase_velocity = gait_config.speed * move_magnitude.max(input_state.turn.abs());
-            let stride_velocity = -phase_velocity * gait_config.step_length;
-            
-            // Push in the direction we're trying to move
-            let push_forward = -stride_velocity * input_state.move_forward * gait_config.body_push_gain;
-            let push_strafe = stride_velocity * input_state.move_strafe * gait_config.body_push_gain;
-            
-            body_push.z += push_forward * SCALE;
-            body_push.x += push_strafe * SCALE;
-            stance_count += 1;
-        }
-    }
-
-    // Second pass: find where stance feet end up, to determine body height
-    let mut stance_foot_heights: Vec<f32> = Vec::new();
-    
-    let all_legs = [
-        (&hexapod.0.legs.left_front, LegId::LeftFront),
-        (&hexapod.0.legs.left_middle, LegId::LeftMiddle),
-        (&hexapod.0.legs.left_back, LegId::LeftBack),
-        (&hexapod.0.legs.right_front, LegId::RightFront),
-        (&hexapod.0.legs.right_middle, LegId::RightMiddle),
-        (&hexapod.0.legs.right_back, LegId::RightBack),
-    ];
-    
-    let phase_offsets_map: std::collections::HashMap<_, _> = phase_offsets.iter().cloned().collect();
-    
-    for (leg, leg_id) in &all_legs {
-        if !gait_config.is_leg_enabled(*leg_id) {
-            continue;
-        }
-        
-        let phase_offset = phase_offsets_map.get(leg_id).copied().unwrap_or(0.0);
-        let duty_factor = match gait_config.gait_type {
-            GaitType::Ripple => 0.83,
-            _ => gait_config.duty_factor,
-        };
-
-        let leg_state = calculate_leg_state(
-            walk.phase,
-            phase_offset,
-            duty_factor,
-            true,
-        );
-        
-        // Only consider stance feet
-        if !leg_state.is_swing {
-            let joints = compute_leg_joints(leg);
-            stance_foot_heights.push(joints[3].y);
-        }
-    }
-
-    // Calculate body height so lowest stance foot touches ground
-    let body_height = if !stance_foot_heights.is_empty() {
-        let lowest_foot_offset = stance_foot_heights.iter().cloned().fold(f32::INFINITY, f32::min);
-        // Body height = ground level - lowest foot offset + small gap
-        ground_level - lowest_foot_offset + foot_radius
-    } else {
-        walk.body_pos.y // Keep current height if no feet on ground
-    };
-
-    // Move body based on stance feet pushing (in world coordinates, rotated by body yaw)
-    if stance_count > 0 && is_moving {
-        let avg_push = body_push / stance_count as f32;
-        
-        // Rotate push by body yaw to get world movement
-        let yaw = input_state.body_yaw;
-        let world_push_x = avg_push.x * yaw.cos() - avg_push.z * yaw.sin();
-        let world_push_z = avg_push.x * yaw.sin() + avg_push.z * yaw.cos();
-        
-        walk.body_pos.x += world_push_x * dt;
-        walk.body_pos.z += world_push_z * dt;
-    }
-    walk.body_pos.y = body_height;
-
-    // Update body transform with position and rotation
     if let Ok(mut transform) = body_query.get_mut(body.0) {
-        transform.translation = walk.body_pos;
-        transform.rotation = Quat::from_rotation_y(input_state.body_yaw);
+        transform.translation = walk.0.body_pos;
+        transform.rotation = Quat::from_rotation_y(input_state.0.body_yaw);
     }
 
     clear_body_children(body.0, &mut commands, &children_query);
@@ -838,7 +659,7 @@ fn render_legs(
         let joint_mesh_handle = meshes.add(Sphere::new(joint_radius));
 
         let mut spawn_leg_from_angles = |leg: &Leg| {
-            let all_joints = compute_leg_joints(leg);
+            let all_joints = compute_leg_joints(leg, SCALE);
             let anchor = all_joints[0];
             let coxa_end = all_joints[1];
             let femur_end = all_joints[2];
@@ -892,56 +713,10 @@ fn render_legs(
 
 
 
-fn compute_leg_joints(leg: &Leg) -> [Vec3; 4] {
-    let anchor = Vec3::new(
-        leg.location.x * SCALE,
-        leg.location.z * SCALE,
-        leg.location.y * SCALE,
-    );
-
-    let coxa_len = leg.coxa_length * SCALE;
-    let femur_len = leg.femur_length * SCALE;
-    let tibia_len = leg.tibia_length * SCALE;
-
-    // Base yaw: left legs point in -X direction (PI), right legs point in +X direction (0)
-    let base_yaw = if leg.location.x >= 0.0 { 0.0 } else { std::f32::consts::PI };
-    // Add mount angle (the physical angle the servo is mounted at)
-    // and the coxa servo angle (controlled by IK)
-    let mount_yaw = leg.mount_angle.to_radians();
-    let coxa_yaw = base_yaw + mount_yaw + leg.target_coxa_angle.to_radians();
-    let femur_pitch = leg.target_femur_angle.to_radians();
-    let tibia_pitch = -leg.target_tibia_angle.to_radians();
-
-    let forward = Vec3::new(coxa_yaw.cos(), 0.0, coxa_yaw.sin());
-    let up = Vec3::Y;
-
-    let coxa_end = anchor + forward * coxa_len;
-    let femur_dir = forward * femur_pitch.cos() + up * femur_pitch.sin();
-    let femur_end = coxa_end + femur_dir * femur_len;
-
-    let tibia_total_pitch = femur_pitch + tibia_pitch;
-    let tibia_dir = forward * tibia_total_pitch.cos() + up * tibia_total_pitch.sin();
-    let tibia_end = femur_end + tibia_dir * tibia_len;
-
-    [anchor, coxa_end, femur_end, tibia_end]
-}
-
-
 fn clear_body_children(body: Entity, commands: &mut Commands, children_query: &Query<&Children>) {
     if let Ok(children) = children_query.get(body) {
         for child in children.iter() {
             commands.entity(child).despawn();
         }
-    }
-}
-
-fn get_leg_mut(hexapod: &mut Hexapod, leg_id: LegId) -> &mut Leg {
-    match leg_id {
-        LegId::LeftFront => &mut hexapod.legs.left_front,
-        LegId::LeftMiddle => &mut hexapod.legs.left_middle,
-        LegId::LeftBack => &mut hexapod.legs.left_back,
-        LegId::RightFront => &mut hexapod.legs.right_front,
-        LegId::RightMiddle => &mut hexapod.legs.right_middle,
-        LegId::RightBack => &mut hexapod.legs.right_back,
     }
 }
