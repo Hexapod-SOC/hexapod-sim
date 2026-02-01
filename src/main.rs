@@ -7,7 +7,7 @@ use bevy_asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use camera::{CameraPlugin, CameraSettingsPlugin, ScenePlugin};
 use bevy_rapier3d::prelude::*;
-use hexgait::{compute_leg_joints, step_hexapod, GaitConfig, InputState, WalkState};
+use hexmath::{compute_leg_joints, step_hexapod, GaitConfig, InputState, WalkState};
 use hexmath::hexapod::{Hexapod, Leg};
 use gait::{GaitDisplayInfo, gait_input_system};
 

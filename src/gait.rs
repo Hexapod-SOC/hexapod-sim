@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use hexgait::{GaitConfig, GaitType};
+use hexmath::{GaitConfig, GaitType};
 use crate::GaitConfigRes;
 use hexmath::hexapod::LegId;
 
