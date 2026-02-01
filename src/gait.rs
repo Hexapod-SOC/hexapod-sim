@@ -85,18 +85,22 @@ pub struct GaitConfig {
     
     /// Duty factor: portion of cycle leg is on ground (0.5 = 50% stance, 50% swing)
     pub duty_factor: f32,
+
+    /// Multiplier for how much stance legs push the body
+    pub body_push_gain: f32,
 }
 
 impl Default for GaitConfig {
     fn default() -> Self {
         Self {
             gait_type: GaitType::Tripod,
-            step_length: 50.0, // Increased stride length
-            step_height: 30.0,
+            step_length: 70.0, // Increased stride length
+            step_height: 50.0,
             speed: 1.5,
             base_height: -70.0,
             disabled_legs: HashSet::new(),
             duty_factor: 0.5,
+            body_push_gain: 2.5,
         }
     }
 }
@@ -233,18 +237,17 @@ pub fn get_leg_phase_offsets(gait_type: GaitType, disabled_legs: &HashSet<LegId>
             ]
         }
         GaitType::Ripple => {
-            // Ripple gait: legs move in sequence, but with more overlap than wave
-            // Typical phase offsets for ripple gait (6 legs):
-            // LF, LM, LB, RB, RM, RF
-            // Offsets: 0.0, 0.166, 0.333, 0.5, 0.666, 0.833
-            // This gives a smooth ripple with 2-3 legs in swing at once
+            // Ripple gait: legs move in sequence, alternating sides
+            // Typical phase order (6 legs):
+            // LF, RM, LB, RF, LM, RB
+            // With higher duty factor, only one leg lifts at a time
             [
                 (LegId::LeftFront, 0.0),
-                (LegId::LeftMiddle, 0.166),
+                (LegId::RightMiddle, 0.166),
                 (LegId::LeftBack, 0.333),
-                (LegId::RightBack, 0.5),
-                (LegId::RightMiddle, 0.666),
-                (LegId::RightFront, 0.833),
+                (LegId::RightFront, 0.5),
+                (LegId::LeftMiddle, 0.666),
+                (LegId::RightBack, 0.833),
             ]
         }
     }

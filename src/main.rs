@@ -42,6 +42,13 @@ struct InputState {
 #[derive(Resource)]
 struct HexapodState(Hexapod);
 
+#[derive(Resource)]
+struct SimulationSpeed {
+    value: f32,
+    min: f32,
+    max: f32,
+}
+
 /// Marker component for the camera that follows the hexapod
 #[derive(Component)]
 struct FollowCamera {
@@ -61,14 +68,20 @@ fn main() {
         .init_resource::<InputState>()
         .init_resource::<GaitConfig>()
         .init_resource::<GaitDisplayInfo>()
+        .insert_resource(SimulationSpeed { value: 1.0, min: 0.1, max: 2.0 })
         .add_systems(Startup, setup)
-        .add_systems(PostStartup, (setup_follow_camera, setup_gait_ui))
+        .add_systems(PostStartup, (setup_follow_camera, setup_gait_ui, setup_angles_ui, setup_speed_ui))
         .add_systems(Update, (
             gait_input_system,
+            handle_gait_tuning_input,
             handle_input_system,
             walk_and_render_system,
             camera_follow_system,
             update_gait_ui,
+            update_angles_ui,
+            update_speed_ui,
+            handle_speed_slider_input,
+            handle_speed_keybinds,
         ).chain())
         .run();
 }
@@ -110,6 +123,19 @@ fn camera_follow_system(
 #[derive(Component)]
 struct GaitUiText;
 
+/// Marker component for joint angles UI text
+#[derive(Component)]
+struct JointAnglesUiText;
+
+#[derive(Component)]
+struct SpeedSliderTrack;
+
+#[derive(Component)]
+struct SpeedSliderHandle;
+
+#[derive(Component)]
+struct SpeedSliderText;
+
 /// Setup the gait display UI
 fn setup_gait_ui(mut commands: Commands) {
     commands.spawn((
@@ -129,6 +155,77 @@ fn setup_gait_ui(mut commands: Commands) {
     ));
 }
 
+/// Setup the joint angles display UI
+fn setup_angles_ui(mut commands: Commands) {
+    commands.spawn((
+        Text::new(""),
+        TextFont {
+            font_size: 16.0,
+            ..default()
+        },
+        TextColor(Color::srgb(0.85, 0.9, 1.0)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(10.0),
+            right: Val::Px(10.0),
+            ..default()
+        },
+        JointAnglesUiText,
+    ));
+}
+
+fn setup_speed_ui(mut commands: Commands) {
+    const TRACK_WIDTH: f32 = 220.0;
+    const TRACK_HEIGHT: f32 = 18.0;
+    const HANDLE_WIDTH: f32 = 10.0;
+    const HANDLE_HEIGHT: f32 = 22.0;
+
+    commands.spawn((
+        Text::new("Sim Speed: 1.00x"),
+        TextFont {
+            font_size: 16.0,
+            ..default()
+        },
+        TextColor(Color::srgb(0.9, 0.9, 0.9)),
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: Val::Px(16.0),
+            left: Val::Px(10.0),
+            ..default()
+        },
+        SpeedSliderText,
+    ));
+
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: Val::Px(40.0),
+            left: Val::Px(10.0),
+            width: Val::Px(TRACK_WIDTH),
+            height: Val::Px(TRACK_HEIGHT),
+            ..default()
+        },
+        BackgroundColor(Color::srgb(0.2, 0.2, 0.25)),
+        BorderRadius::all(Val::Px(6.0)),
+        Interaction::default(),
+        SpeedSliderTrack,
+    )).with_children(|parent| {
+        parent.spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(-(HANDLE_HEIGHT - TRACK_HEIGHT) * 0.5),
+                width: Val::Px(HANDLE_WIDTH),
+                height: Val::Px(HANDLE_HEIGHT),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.9, 0.7, 0.3)),
+            BorderRadius::all(Val::Px(4.0)),
+            SpeedSliderHandle,
+        ));
+    });
+}
+
 /// Update the gait UI display
 fn update_gait_ui(
     gait_config: Res<GaitConfig>,
@@ -140,17 +237,185 @@ fn update_gait_ui(
             "Gait: {} (1/2/3/4 or Tab to switch)\n\
              Legs: {}/6 enabled\n\
              Disabled: {}\n\
-             Speed: {:.1}x\n\
+             Gait Speed: {:.1}x\n\
+             Step L: {:.0}  Step H: {:.0}\n\
+             Base H: {:.0}  Duty: {:.2}\n\
+             Push: {:.2}\n\
              \n\
              Controls:\n\
              1=Tripod 2=Tetrapod 3=Wave 4=Ripple\n\
+             Z/X StepL  C/V StepH  B/N BaseH\n\
+             G/H Duty   J/K Push   ,/. GaitSpeed\n\
              WASD - Move | QE - Turn\n\
              F1-F6 - Toggle legs",
             display_info.current_gait_name,
             display_info.enabled_legs,
             display_info.disabled_legs_list,
             gait_config.speed,
+            gait_config.step_length,
+            gait_config.step_height,
+            gait_config.base_height,
+            gait_config.duty_factor,
+            gait_config.body_push_gain,
         );
+    }
+}
+
+fn handle_gait_tuning_input(
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mut gait_config: ResMut<GaitConfig>,
+) {
+    const STEP_LEN_STEP: f32 = 5.0;
+    const STEP_H_STEP: f32 = 2.0;
+    const BASE_H_STEP: f32 = 2.0;
+    const DUTY_STEP: f32 = 0.02;
+    const PUSH_STEP: f32 = 0.1;
+    const GAIT_SPEED_STEP: f32 = 0.1;
+
+    if keyboard.just_pressed(KeyCode::KeyZ) {
+        gait_config.step_length = (gait_config.step_length - STEP_LEN_STEP).max(5.0);
+    }
+    if keyboard.just_pressed(KeyCode::KeyX) {
+        gait_config.step_length = (gait_config.step_length + STEP_LEN_STEP).min(120.0);
+    }
+
+    if keyboard.just_pressed(KeyCode::KeyC) {
+        gait_config.step_height = (gait_config.step_height - STEP_H_STEP).max(1.0);
+    }
+    if keyboard.just_pressed(KeyCode::KeyV) {
+        gait_config.step_height = (gait_config.step_height + STEP_H_STEP).min(80.0);
+    }
+
+    if keyboard.just_pressed(KeyCode::KeyB) {
+        gait_config.base_height = (gait_config.base_height - BASE_H_STEP).max(-120.0);
+    }
+    if keyboard.just_pressed(KeyCode::KeyN) {
+        gait_config.base_height = (gait_config.base_height + BASE_H_STEP).min(-10.0);
+    }
+
+    if keyboard.just_pressed(KeyCode::KeyG) {
+        gait_config.duty_factor = (gait_config.duty_factor - DUTY_STEP).clamp(0.2, 0.95);
+    }
+    if keyboard.just_pressed(KeyCode::KeyH) {
+        gait_config.duty_factor = (gait_config.duty_factor + DUTY_STEP).clamp(0.2, 0.95);
+    }
+
+    if keyboard.just_pressed(KeyCode::KeyJ) {
+        gait_config.body_push_gain = (gait_config.body_push_gain - PUSH_STEP).clamp(0.1, 10.0);
+    }
+    if keyboard.just_pressed(KeyCode::KeyK) {
+        gait_config.body_push_gain = (gait_config.body_push_gain + PUSH_STEP).clamp(0.1, 10.0);
+    }
+
+    if keyboard.just_pressed(KeyCode::Comma) {
+        gait_config.speed = (gait_config.speed - GAIT_SPEED_STEP).clamp(0.1, 5.0);
+    }
+    if keyboard.just_pressed(KeyCode::Period) {
+        gait_config.speed = (gait_config.speed + GAIT_SPEED_STEP).clamp(0.1, 5.0);
+    }
+}
+
+/// Update the joint angles display UI
+fn update_angles_ui(
+    hexapod: Res<HexapodState>,
+    mut query: Query<&mut Text, With<JointAnglesUiText>>,
+) {
+    if let Ok(mut text) = query.single_mut() {
+        let legs = [
+            ("LF", &hexapod.0.legs.left_front),
+            ("LM", &hexapod.0.legs.left_middle),
+            ("LB", &hexapod.0.legs.left_back),
+            ("RF", &hexapod.0.legs.right_front),
+            ("RM", &hexapod.0.legs.right_middle),
+            ("RB", &hexapod.0.legs.right_back),
+        ];
+
+        let mut lines = String::from("Joint Angles\n");
+        for (label, leg) in legs {
+            lines.push_str(&format!(
+                "{}  C:{:>5.1} F:{:>5.1} T:{:>5.1}\n",
+                label,
+                leg.target_coxa_angle,
+                leg.target_femur_angle,
+                leg.target_tibia_angle,
+            ));
+        }
+
+        **text = lines;
+    }
+}
+
+fn update_speed_ui(
+    sim_speed: Res<SimulationSpeed>,
+    mut text_query: Query<&mut Text, With<SpeedSliderText>>,
+    mut handle_query: Query<&mut Node, With<SpeedSliderHandle>>,
+) {
+    const TRACK_WIDTH: f32 = 220.0;
+    const HANDLE_WIDTH: f32 = 10.0;
+
+    if let Ok(mut text) = text_query.single_mut() {
+        **text = format!("Sim Speed: {:.2}x", sim_speed.value);
+    }
+
+    let t = ((sim_speed.value - sim_speed.min) / (sim_speed.max - sim_speed.min)).clamp(0.0, 1.0);
+    let handle_x = t * (TRACK_WIDTH - HANDLE_WIDTH);
+
+    if let Ok(mut handle_node) = handle_query.single_mut() {
+        handle_node.left = Val::Px(handle_x);
+    }
+}
+
+fn handle_speed_slider_input(
+    mouse: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window>,
+    track_query: Query<&GlobalTransform, With<SpeedSliderTrack>>,
+    mut sim_speed: ResMut<SimulationSpeed>,
+) {
+    const TRACK_WIDTH: f32 = 220.0;
+    const TRACK_HEIGHT: f32 = 18.0;
+
+    if !mouse.pressed(MouseButton::Left) {
+        return;
+    }
+
+    let window = match windows.single() {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+
+    let cursor = match window.cursor_position() {
+        Some(pos) => pos,
+        None => return,
+    };
+
+    for transform in track_query.iter() {
+        let track_center = transform.translation().truncate();
+        let left = track_center.x - TRACK_WIDTH * 0.5;
+        let right = track_center.x + TRACK_WIDTH * 0.5;
+        let top = track_center.y + TRACK_HEIGHT * 0.5;
+        let bottom = track_center.y - TRACK_HEIGHT * 0.5;
+
+        if cursor.x < left || cursor.x > right || cursor.y < bottom || cursor.y > top {
+            continue;
+        }
+
+        let t = ((cursor.x - left) / TRACK_WIDTH).clamp(0.0, 1.0);
+        sim_speed.value = sim_speed.min + t * (sim_speed.max - sim_speed.min);
+    }
+}
+
+fn handle_speed_keybinds(
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mut sim_speed: ResMut<SimulationSpeed>,
+) {
+    let step = 0.1;
+
+    if keyboard.just_pressed(KeyCode::Minus) || keyboard.just_pressed(KeyCode::NumpadSubtract) {
+        sim_speed.value = (sim_speed.value - step).clamp(sim_speed.min, sim_speed.max);
+    }
+
+    if keyboard.just_pressed(KeyCode::Equal) || keyboard.just_pressed(KeyCode::NumpadAdd) {
+        sim_speed.value = (sim_speed.value + step).clamp(sim_speed.min, sim_speed.max);
     }
 }
 
@@ -159,9 +424,10 @@ fn handle_input_system(
     time: Res<Time>,
     gamepads: Query<&Gamepad>,
     keyboard: Res<ButtonInput<KeyCode>>,
+    sim_speed: Res<SimulationSpeed>,
     mut input_state: ResMut<InputState>,
 ) {
-    let dt = time.delta_secs();
+    let dt = time.delta_secs() * sim_speed.value;
     
     // Reset input
     let mut forward = 0.0;
@@ -347,6 +613,7 @@ fn walk_and_render_system(
     time: Res<Time>,
     input_state: Res<InputState>,
     gait_config: Res<GaitConfig>,
+    sim_speed: Res<SimulationSpeed>,
     mut walk: ResMut<WalkState>,
     mut hexapod: ResMut<HexapodState>,
     body: Res<BodyEntity>,
@@ -356,7 +623,7 @@ fn walk_and_render_system(
     children_query: Query<&Children>,
     mut body_query: Query<&mut Transform>,
 ) {
-    let dt = time.delta_secs();
+    let dt = time.delta_secs() * sim_speed.value;
     
     // Calculate movement magnitude from input
     let move_magnitude = (input_state.move_forward.powi(2) + input_state.move_strafe.powi(2)).sqrt();
@@ -385,10 +652,15 @@ fn walk_and_render_system(
         let is_enabled = gait_config.is_leg_enabled(leg_id);
         
         // Calculate leg's gait state
+        let duty_factor = match gait_config.gait_type {
+            GaitType::Ripple => 0.83,
+            _ => gait_config.duty_factor,
+        };
+
         let leg_state = calculate_leg_state(
             walk.phase,
             phase_offset,
-            gait_config.duty_factor,
+            duty_factor,
             is_enabled,
         );
         
@@ -396,21 +668,21 @@ fn walk_and_render_system(
         let (stride_offset, height_offset) = if is_enabled {
             if leg_state.is_swing {
                 // Swing phase: smooth motion from back to front
-                let t = leg_state.swing_progress;
-                let swing_curve = (t * std::f32::consts::PI).sin(); // Smooth sine curve for height
-                let stride_curve = t * 2.0 - 1.0; // Linear front-to-back
-                
-                let stride = stride_curve * gait_config.step_length * 0.5;
+                let t = leg_state.swing_progress.clamp(0.0, 1.0);
+                let swing_curve = (t * std::f32::consts::PI).sin();
+                let stride_ease = (1.0 - (t * std::f32::consts::PI).cos()) * 0.5; // 0..1
+
+                let stride = (-0.5 + stride_ease) * gait_config.step_length;
                 let height = swing_curve * gait_config.step_height;
                 (stride, height)
             } else {
                 // Stance phase: foot moves backward relative to body
                 let stance_progress = (walk.phase + phase_offset) % 1.0;
-                let swing_duration = 1.0 - gait_config.duty_factor;
-                let stance_normalized = (stance_progress - swing_duration) / gait_config.duty_factor;
-                
-                // Foot pushes from front to back during stance
-                let stride = (0.5 - stance_normalized) * gait_config.step_length;
+                let swing_duration = 1.0 - duty_factor;
+                let stance_normalized = ((stance_progress - swing_duration) / duty_factor).clamp(0.0, 1.0);
+
+                let stance_ease = (1.0 - (stance_normalized * std::f32::consts::PI).cos()) * 0.5; // 0..1
+                let stride = (0.5 - stance_ease) * gait_config.step_length;
                 (stride, 0.0)
             }
         } else {
@@ -469,8 +741,8 @@ fn walk_and_render_system(
             let stride_velocity = -phase_velocity * gait_config.step_length;
             
             // Push in the direction we're trying to move
-            let push_forward = -stride_velocity * input_state.move_forward;
-            let push_strafe = stride_velocity * input_state.move_strafe;
+            let push_forward = -stride_velocity * input_state.move_forward * gait_config.body_push_gain;
+            let push_strafe = stride_velocity * input_state.move_strafe * gait_config.body_push_gain;
             
             body_push.z += push_forward * SCALE;
             body_push.x += push_strafe * SCALE;
@@ -498,10 +770,15 @@ fn walk_and_render_system(
         }
         
         let phase_offset = phase_offsets_map.get(leg_id).copied().unwrap_or(0.0);
+        let duty_factor = match gait_config.gait_type {
+            GaitType::Ripple => 0.83,
+            _ => gait_config.duty_factor,
+        };
+
         let leg_state = calculate_leg_state(
             walk.phase,
             phase_offset,
-            gait_config.duty_factor,
+            duty_factor,
             true,
         );
         
